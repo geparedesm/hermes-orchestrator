@@ -304,6 +304,21 @@ def test_a_login_finished_with_the_page_closed_is_recorded_by_the_scheduler(api,
             ("CREDENTIAL_READY", "dashboard:operator", None), ("CREDENTIAL_LOGIN_FAILED", "dashboard:operator", "EXPIRED")]
 
 
+def test_a_login_agent_manager_lost_ends_as_abandoned(api, services, agents, task):
+    """After an Agent Manager restart the Dashboard gets a finished view, so it stops polling and offers Try again."""
+    from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
+
+    dashboard = {"token": PLUGIN_TOKEN, "principal": "dashboard:operator"}
+    login = api.post("/v1/credentials/codex/login", **dashboard).json()
+    agents.logins.clear()  # Agent Manager restarted: its sessions are gone
+    path = f"/v1/credentials/codex/login/{login['id']}"
+    for gone in (api.get(path, **dashboard), api.delete(path, **dashboard)):
+        assert gone.status_code == 200, gone.text
+        view = gone.json()
+        assert view["state"] == "FAILED" and view["reason"] == "ABANDONED" and view["url"] is None and view["message"]
+    assert api.get(path, token=PLUGIN_TOKEN, principal="telegram:1").status_code == 403
+
+
 def test_dashboard_logins_are_for_approvers_and_their_own_provider(api, services, agents, task):
     from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
 

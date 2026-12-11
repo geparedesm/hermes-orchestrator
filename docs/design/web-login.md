@@ -59,16 +59,21 @@ The login container is the `auth-login.sh` container, tightened:
 - an internal network whose only exit is a per-login egress proxy allowing `machine.provider_domains[provider]`
   (the quota probe's pattern), instead of the default network `auth-login.sh` uses;
 - log driver `none`: the URL, the device code, and the pasted code never reach a Docker log;
+- one container name per session (`ho-l-<hash>`), so a login cancelled while preparing never touches a newer
+  one; a cancel before the container starts starts nothing;
 - labels `ho.login=<session>`; no `ho.execution`, so execution orphan cleanup leaves it alone. The Agent Manager
   reaper removes login containers, proxies, and networks no live session owns (after a restart) and expires
-  sessions past their deadline. Credential volumes are never removed.
+  sessions past their deadline. Whether a resource is still owned is decided at removal time, so a login started
+  during a reaper pass keeps its containers. Credential volumes are never removed.
 
 ## What leaves the container
 
 The attached stream is demultiplexed and only complete lines are parsed (a URL split across reads is not taken
 half-way), after stripping terminal escapes. Only:
 - the first `https` URL whose host is on the provider's list (Claude: `claude.com`, `claude.ai`,
-  `platform.claude.com`, `console.anthropic.com`; Codex: `auth.openai.com`), with no user info or port;
+  `platform.claude.com`, `console.anthropic.com`; Codex: `auth.openai.com`), with no user info or port; a Claude
+  URL must carry `client_id`, `redirect_uri`, and `state`, so a URL cut short by wrapping is never shown (the
+  container also gets `COLUMNS=4096`, having no TTY);
 - for Codex, the device code (`XXXX-XXXX`) printed after that URL.
 
 Everything else is discarded; at most 64 KiB is buffered, and the buffer is cleared once the URL is found or the
@@ -80,7 +85,8 @@ the container's stdin and kept nowhere: not in PostgreSQL, events, logs, or resp
 
 ## Limits
 
-- Sessions live in Agent Manager memory. A restart abandons them; start the login again.
+- Sessions live in Agent Manager memory. A restart abandons them: the control plane answers a lost login with a
+  finished `ABANDONED` view, so the Dashboard stops polling and offers Try again.
 - A finished login stays listed for 10 minutes. If the control plane cannot record it in that time (it is down
   throughout), the login is saved in the volume but the identity stays `AUTH_REQUIRED` until
   `ho auth ready <provider>` is run.

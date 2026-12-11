@@ -141,3 +141,32 @@ def test_the_attached_stream_is_demultiplexed():
     right.close()
     logins.Logins(ops=None)._read(s)
     assert s.state == "WAITING" and s.user_code == "W6VX-C1Z5S"
+
+
+def test_a_claude_url_cut_short_is_not_shown():
+    """Wrapped output must not yield half a sign-in URL: a usable one carries its OAuth parameters."""
+    cut = "visit: https://claude.com/cai/oauth/authorize?code=true&client_id=abc\n&redirect_uri=x&state=y\n"
+    assert logins.find_url("claude", logins.clean(cut)) is None
+    s = session("claude")
+    feed(s, cut, 16)
+    assert s.state == "STARTING" and s.url is None
+
+
+def test_a_code_sent_as_the_login_ends_fails_cleanly():
+    manager = logins.Logins(ops=None)
+    s = session("claude")
+    manager._sessions[s.id] = s
+    feed(s, CLAUDE_OUTPUT, 64)
+    s.socket = None  # the login container just went away
+    view = manager.submit_code(s.id, "abcdefgh123#state")
+    assert view["state"] == "FAILED" and view["reason"] == "LOGIN_FAILED"
+
+
+def test_the_reaper_keeps_resources_of_a_login_started_after_its_snapshot():
+    manager = logins.Logins(ops=None)
+    assert manager._owned("nobody") is False and manager._owned(None) is False
+    s = session("codex")
+    manager._sessions[s.id] = s  # registered while a reaper pass is already running
+    assert manager._owned(s.id) is True
+    manager._finish(s, "FAILED", "CANCELLED")
+    assert manager._owned(s.id) is False

@@ -23,11 +23,11 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 from typing import Any
-from urllib.parse import urlsplit
+from urllib.parse import parse_qsl, urlsplit
 
 from docker.errors import DockerException, NotFound
 from docker.types import LogConfig, Mount
-from requests.exceptions import Timeout
+from requests.exceptions import ConnectionError as RequestsConnectionError, Timeout
 
 from . import stack
 from .plan import ContainerPlan, Rejected, WORKER_UID
@@ -41,6 +41,8 @@ _IDENTITY = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}$")
 # Hosts whose URLs may be shown to the operator; anything else the CLI prints is dropped.
 URL_HOSTS = {"claude": {"claude.com", "claude.ai", "platform.claude.com", "console.anthropic.com"},
              "codex": {"auth.openai.com"}}
+# Query parameters a usable sign-in URL carries: a URL cut short (wrapped output) is never shown.
+URL_PARAMS = {"claude": ("client_id", "redirect_uri", "state"), "codex": ()}
 # What a Claude sign-in page hands back: the authorization code and its state, joined by '#'.
 CODE = re.compile(r"^[A-Za-z0-9._~#-]{8,512}$")
 _DEVICE_CODE = re.compile(r"\b([A-Z0-9]{4}-[A-Z0-9]{4,6})\b")
@@ -80,7 +82,9 @@ def find_url(provider: str, text: str) -> str | None:
         except ValueError:
             continue
         if parts.scheme == "https" and parts.hostname in URL_HOSTS[provider] and not parts.username and parts.port is None:
-            return url
+            query = {key for key, _ in parse_qsl(parts.query, keep_blank_values=True)}
+            if all(param in query for param in URL_PARAMS[provider]):
+                return url
     return None
 
 
@@ -160,8 +164,11 @@ class Logins:
                 raise LoginConflict("the login is not waiting for a code")
             session.code_sent = True
             session.state = "VERIFYING"
+            sock = session.socket
         try:
-            session.socket.sendall(code.encode() + b"\n")
+            if sock is None:  # the login ended at this moment (expired or the CLI exited)
+                raise OSError("login container is gone")
+            sock.sendall(code.encode() + b"\n")
         except OSError:
             self._finish(session, "FAILED", "LOGIN_FAILED")
         return session.view()
@@ -196,20 +203,26 @@ class Logins:
         with self._lock:
             self._forget_old()
             sessions = list(self._sessions.values())
-            live = {s.id for s in sessions if s.state in ACTIVE}
         for session in sessions:
             if session.state in ACTIVE and session.expires_at <= now:
                 self._finish(session, "FAILED", "EXPIRED")
                 self._stop(session)
         filters = {"label": ["ho.managed=true", "ho.login", stack.LABEL]}
         for container in self.ops.client.containers.list(all=True, filters=filters):
-            if container.labels.get("ho.login") not in live:
+            if not self._owned(container.labels.get("ho.login")):
                 with suppress(DockerException):
                     container.remove(force=True, v=True)
         for network in self.ops.client.networks.list(filters=filters):
-            if (network.attrs.get("Labels") or {}).get("ho.login") not in live:
+            if not self._owned((network.attrs.get("Labels") or {}).get("ho.login")):
                 with suppress(DockerException):
                     network.remove()
+
+    def _owned(self, session_id: str | None) -> bool:
+        """Whether a login resource still belongs to a session in progress, decided now (not from an earlier
+        snapshot), so a login started while the reaper runs keeps its containers."""
+        with self._lock:
+            session = self._sessions.get(session_id or "")
+            return session is not None and session.state in ACTIVE
 
     # ------------------------------------------------------------- internals
 
@@ -276,23 +289,24 @@ class Logins:
         plan = ContainerPlan(session.id, short, "", "", "LOGIN", f"{provider}-generic", [], {}, labels, [],
                              0.5, LOGIN_MEMORY, 128, session.expires_at, "PROVIDER_ONLY",
                              allowed_domains=list(self.ops.platform["machine"]["provider_domains"][provider]))
-        name = "ho-l-" + sha256(f"{stack.NAME}/{provider}/{session.identity}".encode()).hexdigest()[:16]
+        # One name per session: a cancelled login still preparing can never touch a newer login's container.
+        name = "ho-l-" + sha256(f"{stack.NAME}/{session.id}".encode()).hexdigest()[:16]
         try:
             image = self.ops.ensure_image(f"{provider}-generic")
             if image.labels.get("org.hermes-orchestrator.provider") != provider:
                 raise Rejected("login image does not match the provider")
             volume = self._volume(session, image.id)
             with self.ops._lock:
-                stale = self.ops._find(name)
-                if stale is not None:  # a login abandoned by a restart; the reaper would remove it too
-                    stale.remove(force=True, v=True)
+                if session.cancel.is_set():  # cancelled while preparing: start nothing
+                    return
                 self.ops._check_capacity(plan)
                 network = self.ops._ensure_network(plan.execution_network, {**labels, "ho.kind": "login-network"}, internal=True)
                 proxy = self.ops._start_proxy(plan)
                 proxy.reload()
                 url = f"http://{proxy.attrs['NetworkSettings']['Networks'][plan.execution_network]['IPAddress']}:3128"
                 env = {"HTTPS_PROXY": url, "HTTP_PROXY": url, "https_proxy": url, "http_proxy": url,
-                       "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1"}
+                       "NO_PROXY": "localhost,127.0.0.1", "no_proxy": "localhost,127.0.0.1",
+                       "COLUMNS": "4096"}  # no TTY: keep the sign-in URL on one line
                 session.container = self.ops.client.containers.create(
                     image.id, entrypoint=["/opt/ho/bin/ho-auth-login"], name=name, user=f"{WORKER_UID}:{WORKER_UID}",
                     working_dir="/tmp", environment=env, labels={**labels, "ho.kind": "login"},
@@ -316,8 +330,10 @@ class Logins:
             remaining = (session.expires_at - datetime.now(timezone.utc)).total_seconds()
             try:
                 exit_code = session.container.wait(timeout=max(1, remaining)).get("StatusCode")
-            except Timeout:
-                self._finish(session, "FAILED", "EXPIRED")
+            except (Timeout, RequestsConnectionError):
+                # docker-py reports a read timeout on its unix socket as a ConnectionError.
+                expired = datetime.now(timezone.utc) >= session.expires_at - timedelta(seconds=5)
+                self._finish(session, "FAILED", "EXPIRED" if expired else "LOGIN_FAILED")
                 return
             reader.join(timeout=5)
             if exit_code == 0:

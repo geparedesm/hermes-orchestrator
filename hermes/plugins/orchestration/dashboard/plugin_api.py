@@ -170,7 +170,8 @@ def role_model(provider: str, role: str, body: AgentModelBody) -> Any:
 # Provider logins (docs/design/web-login.md). Registered before /agents/{provider}/{verb} so "login" is not read
 # as a verb. The control plane allows them only for approvers; the code typed here goes to the CLI and nowhere else.
 class LoginCodeBody(BaseModel):
-    code: str = Field(min_length=1, max_length=1024)
+    # Unconstrained on purpose: a validation error would echo the pasted code. Checked below with a fixed message.
+    code: str
 
 
 @router.post("/agents/{provider}/login")
@@ -185,7 +186,10 @@ def login_status(provider: str, session: str) -> Any:
 
 @router.post("/agents/{provider}/login/{session}/code")
 def login_code(provider: str, session: str, body: LoginCodeBody) -> Any:
-    return _call(_api().login_code, provider, session, body.code.strip())
+    code = body.code.strip()
+    if not 8 <= len(code) <= 512:
+        raise HTTPException(status_code=400, detail="that does not look like the code the sign-in page shows")
+    return _call(_api().login_code, provider, session, code)
 
 
 @router.delete("/agents/{provider}/login/{session}")

@@ -39,6 +39,13 @@ _LOGIN_FIELDS = ("id", "provider", "identity", "state", "reason", "message", "ne
                  "expires_at", "finished_at")
 
 
+class LoginGone(NotFound):
+    """Agent Manager no longer has the login (it restarted, or the finished login was dropped)."""
+
+
+ABANDONED = "This login is no longer running (the platform restarted, or it ended a while ago). Start it again."
+
+
 class Credentials:
     def __init__(self, ctx: Context, tasks: Tasks, executions: Executions) -> None:
         self.ctx = ctx
@@ -135,7 +142,7 @@ class Credentials:
             return fn(*args)
         except AgentManagerError as exc:
             if exc.status == 404:
-                raise NotFound("that login is no longer available; start it again") from exc
+                raise LoginGone("that login is no longer available; start it again") from exc
             if exc.status == 409:
                 raise Conflict(exc.message) from exc
             if exc.status in (403, 422):
@@ -175,7 +182,10 @@ class Credentials:
     def login_status(self, uow: UnitOfWork, provider: str, session: str, *, principal: Principal) -> dict[str, Any]:
         """A login's progress. A finished login's outcome is recorded here or by `sync_logins`, whichever comes first:
         a success marks the identity READY and resumes the tasks waiting for it, exactly as `ho auth ready` does."""
-        view = self._login_session(provider, session, principal)
+        try:
+            view = self._login_session(provider, session, principal)
+        except LoginGone:
+            return self._abandoned(provider, session)
         result = self._public(view)
         if view["state"] in ("SUCCEEDED", "FAILED") and not view.get("acknowledged"):
             recorded = self._record_login(uow, view, principal)
@@ -183,6 +193,12 @@ class Credentials:
                 result["tasks_resumed"] = recorded
             uow.after_commit.append(lambda: self._acknowledge(session))
         return result
+
+    def _abandoned(self, provider: str, session: str) -> dict[str, Any]:
+        """A finished view for a login Agent Manager lost, so the Dashboard stops polling and offers to start again."""
+        return {**{k: None for k in _LOGIN_FIELDS}, "id": session, "provider": provider,
+                "identity": self.ctx.provider_identity, "state": "FAILED", "reason": "ABANDONED", "message": ABANDONED,
+                "needs_code": False}
 
     def _record_login(self, uow: UnitOfWork, view: dict[str, Any], principal: Principal) -> list[str] | None:
         """Record a finished Dashboard login once. PostgreSQL is the authority: a per-login lock and the outcome
@@ -222,7 +238,7 @@ class Credentials:
             try:
                 with self.ctx.unit_of_work() as uow:
                     uow.cur.execute("SELECT actor FROM events WHERE type = 'CREDENTIAL_LOGIN_STARTED' "
-                                    "AND data->>'session' = %s LIMIT 1", (view["id"],))
+                                    "AND data->>'session' = %s ORDER BY seq LIMIT 1", (view["id"],))
                     row = uow.cur.fetchone()
                     try:
                         principal = Principal.parse(row["actor"]) if row else Principal("control-plane", "login")
@@ -230,8 +246,8 @@ class Credentials:
                         principal = Principal("control-plane", "login")
                     if self._record_login(uow, view, principal) is not None:
                         recorded += 1
-            except (Conflict, UpstreamError) as exc:  # e.g. Agent Manager briefly unreachable; retried next pass
-                log.warning("could not record login %s yet: %s", view["id"], exc)
+            except Exception:  # noqa: BLE001 - one login must not stop the others; retried on the next pass
+                log.exception("could not record login %s yet", view["id"])
                 continue
             self._acknowledge(view["id"])
         return {"logins_recorded": recorded}
@@ -243,5 +259,8 @@ class Credentials:
         return self._public(self._login_call(self.ctx.agents.login_code, session, code))  # type: ignore[union-attr]
 
     def cancel_login(self, provider: str, session: str, *, principal: Principal) -> dict[str, Any]:
-        self._login_session(provider, session, principal)
-        return self._public(self._login_call(self.ctx.agents.cancel_login, session))  # type: ignore[union-attr]
+        try:
+            self._login_session(provider, session, principal)
+            return self._public(self._login_call(self.ctx.agents.cancel_login, session))  # type: ignore[union-attr]
+        except LoginGone:
+            return self._abandoned(provider, session)
