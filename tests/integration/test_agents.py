@@ -223,6 +223,126 @@ def test_missing_credential_volume_reruns_the_assignment_after_login(api, servic
     assert api.get(f"/v1/executions/{new['continued_by']}").json()["resume_of"] == execution
 
 
+def test_a_dashboard_login_resumes_waiting_work(api, services, agents, task):
+    """docs/design/web-login.md: the login runs in Agent Manager; its success marks the identity READY once."""
+    from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
+
+    execution = run_agent(api, task, provider="claude").json()["id"]
+    agents.finish_agent(execution, (FIXTURES / "claude-auth-failure.jsonl").read_bytes(), exit_code=1)
+    services.scheduler.run_once()
+    assert api.get(f"/v1/tasks/{task}").json()["state"] == "AUTH_REQUIRED"
+
+    dashboard = {"token": PLUGIN_TOKEN, "principal": "dashboard:operator"}
+    started = api.post("/v1/credentials/claude/login", **dashboard)
+    assert started.status_code == 200, started.text
+    login = started.json()
+    assert login["state"] == "WAITING" and login["needs_code"] and login["url"].startswith("https://claude.com/")
+    assert "acknowledged" not in login
+    # Starting again while it waits returns the same login (a reloaded page).
+    assert api.post("/v1/credentials/claude/login", **dashboard).json()["id"] == login["id"]
+    path = f"/v1/credentials/claude/login/{login['id']}"
+    # A malformed code is refused without being echoed back.
+    refused = api.post(path + "/code", {"code": "<script>bad</script>"}, **dashboard)
+    assert refused.status_code == 400 and "script" not in refused.text
+    assert api.post(path + "/code", {"code": "abcDEF123-_#state42"}, **dashboard).json()["state"] == "VERIFYING"
+    assert agents.login_codes == ["abcDEF123-_#state42"]
+    assert api.get(path, **dashboard).json()["state"] == "VERIFYING"
+    assert api.get(f"/v1/tasks/{task}").json()["state"] == "AUTH_REQUIRED"
+
+    agents.finish_login(login["id"])
+    done = api.get(path, **dashboard).json()
+    assert done["state"] == "SUCCEEDED" and done["tasks_resumed"] == [task] and done["url"] is None
+    assert api.get(f"/v1/tasks/{task}").json()["state"] == "READY"
+    assert credential(api, "claude")["status"] == "READY"
+    # Later reads do not mark it again.
+    assert "tasks_resumed" not in api.get(path, **dashboard).json()
+    with services.ctx.db.transaction() as cur:
+        cur.execute("SELECT type, actor FROM events WHERE type LIKE 'CREDENTIAL_%%' ORDER BY seq")
+        assert [(r["type"], r["actor"]) for r in cur.fetchall()] == [
+            ("CREDENTIAL_LOGIN_STARTED", "dashboard:operator"), ("CREDENTIAL_LOGIN_STARTED", "dashboard:operator"),
+            ("CREDENTIAL_READY", "dashboard:operator")]
+        cur.execute("SELECT count(*) AS n FROM events WHERE data::text LIKE %s", ("%state42%",))
+        assert cur.fetchone()["n"] == 0  # the code never reaches PostgreSQL
+
+
+def test_a_login_finished_with_the_page_closed_is_recorded_by_the_scheduler(api, services, agents, task):
+    """web-login.md: nobody reads the finished login's status; the scheduler records it, once, as its starter."""
+    from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
+
+    execution = run_agent(api, task, provider="claude").json()["id"]
+    agents.finish_agent(execution, (FIXTURES / "claude-auth-failure.jsonl").read_bytes(), exit_code=1)
+    services.scheduler.run_once()
+    assert api.get(f"/v1/tasks/{task}").json()["state"] == "AUTH_REQUIRED"
+
+    dashboard = {"token": PLUGIN_TOKEN, "principal": "dashboard:operator"}
+    login = api.post("/v1/credentials/claude/login", **dashboard).json()
+    agents.finish_login(login["id"])
+    # Agent Manager unreachable: nothing is recorded and nothing fails; the next pass retries.
+    agents.fail_with = AgentManagerError(0, "unavailable", "down")
+    assert services.credentials.sync_logins() == {"logins_recorded": 0}
+    agents.fail_with = None
+    assert services.credentials.sync_logins() == {"logins_recorded": 1}
+    assert api.get(f"/v1/tasks/{task}").json()["state"] == "READY"
+    assert credential(api, "claude")["status"] == "READY"
+    assert agents.logins[login["id"]]["acknowledged"] is True
+    assert services.credentials.sync_logins() == {"logins_recorded": 0}
+    # The page reopened afterwards: the outcome is shown and not recorded again.
+    done = api.get(f"/v1/credentials/claude/login/{login['id']}", **dashboard).json()
+    assert done["state"] == "SUCCEEDED" and "tasks_resumed" not in done
+
+    # Even if Agent Manager never got the acknowledgement, PostgreSQL refuses a second recording.
+    agents.logins[login["id"]]["acknowledged"] = False
+    assert services.credentials.sync_logins() == {"logins_recorded": 0}
+
+    failed = api.post("/v1/credentials/codex/login", **dashboard).json()
+    agents.finish_login(failed["id"], ok=False, reason="EXPIRED")
+    assert services.credentials.sync_logins() == {"logins_recorded": 1}
+    with services.ctx.db.transaction() as cur:
+        cur.execute("SELECT type, actor, data->>'reason' AS reason FROM events "
+                    "WHERE type IN ('CREDENTIAL_READY', 'CREDENTIAL_LOGIN_FAILED') ORDER BY seq")
+        assert [(r["type"], r["actor"], r["reason"]) for r in cur.fetchall()] == [
+            ("CREDENTIAL_READY", "dashboard:operator", None), ("CREDENTIAL_LOGIN_FAILED", "dashboard:operator", "EXPIRED")]
+
+
+def test_a_login_agent_manager_lost_ends_as_abandoned(api, services, agents, task):
+    """After an Agent Manager restart the Dashboard gets a finished view, so it stops polling and offers Try again."""
+    from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
+
+    dashboard = {"token": PLUGIN_TOKEN, "principal": "dashboard:operator"}
+    login = api.post("/v1/credentials/codex/login", **dashboard).json()
+    agents.logins.clear()  # Agent Manager restarted: its sessions are gone
+    path = f"/v1/credentials/codex/login/{login['id']}"
+    for gone in (api.get(path, **dashboard), api.delete(path, **dashboard)):
+        assert gone.status_code == 200, gone.text
+        view = gone.json()
+        assert view["state"] == "FAILED" and view["reason"] == "ABANDONED" and view["url"] is None and view["message"]
+    assert api.get(path, token=PLUGIN_TOKEN, principal="telegram:1").status_code == 403
+
+
+def test_dashboard_logins_are_for_approvers_and_their_own_provider(api, services, agents, task):
+    from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
+
+    assert api.post("/v1/credentials/codex/login", token=PLUGIN_TOKEN, principal="telegram:1").status_code == 403
+    assert api.post("/v1/credentials/gemini/login", token=PLUGIN_TOKEN, principal="dashboard:operator").status_code == 404
+    dashboard = {"token": PLUGIN_TOKEN, "principal": "dashboard:operator"}
+    login = api.post("/v1/credentials/codex/login", **dashboard).json()
+    assert login["user_code"] == "ABCD-12345" and not login["needs_code"]
+    # A Codex login takes no code; a session is reachable only under its own provider.
+    assert api.post(f"/v1/credentials/codex/login/{login['id']}/code", {"code": "abcdefgh12"}, **dashboard).status_code == 409
+    assert api.get(f"/v1/credentials/claude/login/{login['id']}", **dashboard).status_code == 404
+    assert api.get(f"/v1/credentials/codex/login/{login['id']}", token=PLUGIN_TOKEN, principal="telegram:1").status_code == 403
+    assert api.get("/v1/credentials/codex/login/not-a-uuid", **dashboard).status_code == 400
+    cancelled = api.delete(f"/v1/credentials/codex/login/{login['id']}", **dashboard).json()
+    assert cancelled["state"] == "FAILED" and cancelled["reason"] == "CANCELLED"
+    assert api.get(f"/v1/credentials/codex/login/{login['id']}", **dashboard).json()["state"] == "FAILED"
+    api.get(f"/v1/credentials/codex/login/{login['id']}", **dashboard)
+    with services.ctx.db.transaction() as cur:
+        cur.execute("SELECT data->>'reason' AS reason FROM events WHERE type = 'CREDENTIAL_LOGIN_FAILED'")
+        assert [r["reason"] for r in cur.fetchall()] == ["CANCELLED"]  # recorded once
+    agents.fail_with = AgentManagerError(0, "unavailable", "down")
+    assert api.post("/v1/credentials/codex/login", **dashboard).status_code == 502
+
+
 def test_only_the_operator_confirms_logins(api, task):
     from conftest import PLUGIN_TOKEN  # type: ignore[import-not-found]
 

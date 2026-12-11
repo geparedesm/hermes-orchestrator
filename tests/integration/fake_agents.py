@@ -8,6 +8,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 
 import base64
+import uuid
 from typing import Any
 
 from control_plane.agentmgr import AgentManagerError
@@ -29,6 +30,8 @@ class FakeAgentManager:
         self.preflight_passes = True  # developer runs report a passing preflight (ho-verify) unless a test sets False
         self.quota_calls: list[tuple[str, str]] = []
         self.quota_results: dict[str, Any] = {}
+        self.logins: dict[str, dict[str, Any]] = {}
+        self.login_codes: list[str] = []
 
     def quota(self, provider: str, identity: str) -> dict[str, Any]:
         self.quota_calls.append((provider, identity))
@@ -151,6 +154,63 @@ class FakeAgentManager:
 
     def images(self) -> dict[str, Any]:
         return {"images": ["agent-base", "claude-generic", "codex-generic", "runner-generic"], "versions": {}}
+
+    # Dashboard logins: tests move a session with finish_login(); the real flow is tested in tests/docker.
+    def start_login(self, provider: str, identity: str) -> dict[str, Any]:
+        if self.fail_with:
+            raise self.fail_with
+        for session in self.logins.values():
+            if (session["provider"], session["identity"]) == (provider, identity) and session["state"] in ("STARTING", "WAITING", "VERIFYING"):
+                return dict(session)
+        session_id = str(uuid.uuid4())
+        self.logins[session_id] = {
+            "id": session_id, "provider": provider, "identity": identity, "state": "WAITING", "reason": None,
+            "message": None, "needs_code": provider == "claude", "acknowledged": False, "finished_at": None,
+            "url": "https://claude.com/cai/oauth/authorize?code=true" if provider == "claude" else "https://auth.openai.com/codex/device",
+            "user_code": None if provider == "claude" else "ABCD-12345", "expires_at": datetime.now(timezone.utc).isoformat()}
+        return dict(self.logins[session_id])
+
+    def _login(self, session: str) -> dict[str, Any]:
+        if session not in self.logins:
+            raise AgentManagerError(404, "not_found", f"no login {session}")
+        return self.logins[session]
+
+    def login(self, session: str) -> dict[str, Any]:
+        return dict(self._login(session))
+
+    def login_code(self, session: str, code: str) -> dict[str, Any]:
+        login = self._login(session)
+        if not login["needs_code"] or login["state"] != "WAITING":
+            raise AgentManagerError(409, "conflict", "the login is not waiting for a code")
+        self.login_codes.append(code)
+        login.update(state="VERIFYING", needs_code=False)
+        return dict(login)
+
+    def finish_login(self, session: str, *, ok: bool = True, reason: str | None = None) -> None:
+        login = self._login(session)
+        login.update(state="SUCCEEDED" if ok else "FAILED", reason=None if ok else (reason or "LOGIN_FAILED"),
+                     url=None, user_code=None, needs_code=False, finished_at=datetime.now(timezone.utc).isoformat())
+        if ok:
+            self.volumes.add((login["provider"], login["identity"]))
+
+    def finished_logins(self) -> dict[str, Any]:
+        if self.fail_with:
+            raise self.fail_with
+        return {"logins": [dict(s) for s in self.logins.values()
+                           if s["state"] in ("SUCCEEDED", "FAILED") and not s["acknowledged"]]}
+
+    def acknowledge_login(self, session: str) -> dict[str, Any]:
+        login = self._login(session)
+        first = login["state"] in ("SUCCEEDED", "FAILED") and not login["acknowledged"]
+        if first:
+            login["acknowledged"] = True
+        return {**login, "first": first}
+
+    def cancel_login(self, session: str) -> dict[str, Any]:
+        login = self._login(session)
+        if login["state"] in ("STARTING", "WAITING", "VERIFYING"):
+            login.update(state="FAILED", reason="CANCELLED", url=None, user_code=None, needs_code=False)
+        return dict(login)
 
     def ping(self) -> bool:
         return self.fail_with is None or self.fail_with.status != 0

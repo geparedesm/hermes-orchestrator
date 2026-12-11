@@ -229,6 +229,21 @@ class TaskApi:
             raise ApiError(400, "invalid agent role")
         return self.call("POST", f"/v1/agents/{provider}/models/{role}", {"model": model})
 
+    # Provider logins from the Dashboard (docs/design/web-login.md). Human-only: never offered as LLM tools.
+    def start_login(self, provider: str) -> Any:
+        if provider not in ("claude", "codex"):
+            raise ApiError(400, "invalid agent")
+        return self.call("POST", f"/v1/credentials/{provider}/login", {})
+
+    def login(self, provider: str, session: str) -> Any:
+        return self.call("GET", _login_path(provider, session))
+
+    def login_code(self, provider: str, session: str, code: str) -> Any:
+        return self.call("POST", _login_path(provider, session) + "/code", {"code": code})
+
+    def cancel_login(self, provider: str, session: str) -> Any:
+        return self.call("DELETE", _login_path(provider, session))
+
     def preview_feedback(self, key: str, candidate_id: str, text: str) -> Any:
         return self.call("POST", f"/v1/tasks/{_key(key)}/preview-feedback", {"candidate_id": candidate_id, "text": text})
 
@@ -249,6 +264,12 @@ class TaskApi:
         if note:
             body["note"] = note
         return self.call("POST", f"/v1/approvals/{urllib.parse.quote(approval_id, safe='')}/decision", body)
+
+
+def _login_path(provider: str, session: str) -> str:
+    if provider not in ("claude", "codex") or not re.fullmatch(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}", session or ""):
+        raise ApiError(400, "invalid login")
+    return f"/v1/credentials/{provider}/login/{session}"
 
 
 def _key(key: str) -> str:

@@ -235,6 +235,6 @@ class ClaudeAdapter:
         pinned = any(name.startswith("claude-") for name in pinned_images)
         ok = pinned and credential_present and credential_status != "AUTH_REQUIRED"
         detail = ("ready" if ok else "build images with `make images`" if not pinned
-                  else "run `make auth-claude`" if not credential_present or credential_status == "AUTH_REQUIRED" else "")
+                  else "log in from Dashboard → Agents or run `make auth-claude`" if not credential_present or credential_status == "AUTH_REQUIRED" else "")
         return ProviderHealth(self.provider, ok, pinned, credential_present, credential_status, detail)
 

@@ -433,6 +433,13 @@
 .orch-input { box-sizing: border-box; width: 100%; margin-top: 0.35rem; padding: 0.45rem 0.55rem; border: 1px solid var(--o-border); border-radius: 5px; background: var(--o-bg); color: var(--o-text); font: inherit; }
 .orch-select { appearance: auto; }
 .orch-agent-auth { margin: 10px 0; }
+.orch-login { margin: 10px 0; }
+.orch-login-steps { margin: 0; padding-left: 1.2rem; display: flex; flex-direction: column; gap: 0.75rem; }
+.orch-login-steps li > span { display: block; margin-bottom: 0.35rem; }
+.orch-login-code { font-family: var(--font-mono, ui-monospace, monospace); }
+.orch-login-device { font-family: var(--font-mono, ui-monospace, monospace); font-size: 1.15rem; letter-spacing: 0.08em; font-weight: 600;
+  padding: 0.3rem 0.6rem; border-radius: 0.4rem; background: var(--o-soft); }
+.orch-login-ok { display: flex; align-items: center; gap: 0.45rem; color: var(--o-good); }
 .orch-agentcard-add { border-style: dashed; background: transparent; justify-content: center; }
 .orch-agentcard-addbtn { border: 0; background: transparent; color: var(--o-muted); font: inherit; cursor: pointer; display: flex;
   flex-direction: column; align-items: center; gap: 0.4rem; padding: 1rem; }
@@ -595,3 +602,4 @@
 @media (prefers-reduced-motion: reduce) {
   .orch-overlay, .orch-panel { animation: none; }
 }
+a.orch-btn { text-decoration: none; }

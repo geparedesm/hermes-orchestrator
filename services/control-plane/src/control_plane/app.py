@@ -83,6 +83,7 @@ def build_services(ctx: Context, auth: Authenticator, *, run_scheduler: bool = T
     from .quota_refresh import QuotaRefresh
     scheduler.hooks.append(QuotaRefresh(ctx).background_tick)
     credentials = Credentials(ctx, tasks, executions)
+    scheduler.hooks.append(credentials.sync_logins)  # Dashboard logins finished while no page watched
     git = GitChanges(ctx, tasks, approvals, executions)
     verifications = Verifications(ctx, tasks, executions, git)
     reviews = Reviews(ctx, tasks, executions, git)
@@ -182,6 +183,11 @@ class PreviewFeedback(BaseModel):
 
 class PreviewReady(BaseModel):
     manifest_hash: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+class LoginCodeBody(BaseModel):
+    # Unconstrained here on purpose: a validation error would echo the value; Credentials checks it without echoing.
+    code: str
 
 
 class AgentModelUpdate(BaseModel):
@@ -843,6 +849,26 @@ def create_app(services: Services) -> FastAPI:
             return 200, services.credentials.mark_ready(uow, provider, credential_identity, principal=who)
         return idempotent(idempotency_key, who, {"op": "credential-ready", "provider": provider, "identity": credential_identity},
                           command)
+
+    # Logins started from the Dashboard (docs/design/web-login.md); human principals in platform.approvers only.
+    @app.post("/v1/credentials/{provider}/login")
+    def credential_login(provider: str, who: Principal = Depends(principal)) -> dict[str, Any]:
+        with ctx.unit_of_work() as uow:
+            return services.credentials.start_login(uow, provider, principal=who)
+
+    @app.get("/v1/credentials/{provider}/login/{session}")
+    def credential_login_status(provider: str, session: str, who: Principal = Depends(principal)) -> dict[str, Any]:
+        with ctx.unit_of_work() as uow:
+            return jsonable(services.credentials.login_status(uow, provider, session, principal=who))
+
+    @app.post("/v1/credentials/{provider}/login/{session}/code")
+    def credential_login_code(provider: str, session: str, body: LoginCodeBody,
+                              who: Principal = Depends(principal)) -> dict[str, Any]:
+        return services.credentials.submit_login_code(provider, session, body.code, principal=who)
+
+    @app.delete("/v1/credentials/{provider}/login/{session}")
+    def credential_login_cancel(provider: str, session: str, who: Principal = Depends(principal)) -> dict[str, Any]:
+        return services.credentials.cancel_login(provider, session, principal=who)
 
     @app.get("/v1/workers")
     def workers(_: Identity = Depends(identity)) -> dict[str, Any]:

@@ -35,7 +35,7 @@ are never Hermes LLM tools (AD-10).
 - The Dashboard shows the URL and code. When the container exits successfully, the credential is marked `READY`
   (`Credentials.mark_ready`).
 
-**Connect Claude** (setup-token):
+**Connect Claude** (setup-token; superseded by [web-login.md](web-login.md), which runs the subscription login itself so no token passes through the Dashboard):
 - The person runs `claude setup-token` themselves, as documented today, and pastes the token into a password field.
 - The token travels in memory from the plugin to the control plane to the Agent Manager. It is never logged, stored in
   PostgreSQL, or echoed back.
