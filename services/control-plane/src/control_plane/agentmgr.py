@@ -95,6 +95,24 @@ class AgentManagerClient:
     def quota(self, provider: str, identity: str) -> dict[str, Any]:
         return self._call("POST", f"/v1/providers/{provider}/quota", {"identity": identity}, timeout=60)
 
+    def start_login(self, provider: str, identity: str) -> dict[str, Any]:
+        return self._call("POST", "/v1/logins", {"provider": provider, "identity": identity}, timeout=30)
+
+    def finished_logins(self) -> dict[str, Any]:
+        return self._call("GET", "/v1/logins", timeout=30)
+
+    def login(self, session: str) -> dict[str, Any]:
+        return self._call("GET", f"/v1/logins/{session}", timeout=30)
+
+    def login_code(self, session: str, code: str) -> dict[str, Any]:
+        return self._call("POST", f"/v1/logins/{session}/code", {"code": code}, timeout=30)
+
+    def acknowledge_login(self, session: str) -> dict[str, Any]:
+        return self._call("POST", f"/v1/logins/{session}/acknowledge", timeout=30)
+
+    def cancel_login(self, session: str) -> dict[str, Any]:
+        return self._call("DELETE", f"/v1/logins/{session}", timeout=30)
+
     def ping(self) -> bool:
         try:
             return self._client.get("/health/live").status_code == 200

@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 
 from .docker_ops import CapacityExceeded, CredentialMissing, DockerOps, EnvironmentFailed
 from .images import ImageNotAllowed, ImageUnavailable
+from .logins import LoginConflict, LoginNotFound, Logins
 from .plan import Rejected, build_plan
 
 log = logging.getLogger(__name__)
@@ -35,6 +36,15 @@ class StopRequest(BaseModel):
 
 class QuotaRequest(BaseModel):
     identity: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class LoginRequest(BaseModel):
+    provider: Literal["claude", "codex"]
+    identity: str = Field(default="default", pattern=r"^[a-z0-9][a-z0-9-]{0,62}$")
+
+
+class LoginCode(BaseModel):
+    code: str = Field(min_length=8, max_length=512, pattern=r"^[A-Za-z0-9._~#-]+$")
 
 
 class EnvironmentRequest(BaseModel):
@@ -50,6 +60,7 @@ class EnvironmentRequest(BaseModel):
 
 def create_app(ops: DockerOps, *, token: str, projects_root: Path, projects_root_host: str, reap_seconds: float = 15) -> FastAPI:
     stop_reaper = threading.Event()
+    logins = Logins(ops)
 
     def reaper() -> None:
         while not stop_reaper.wait(reap_seconds):
@@ -59,6 +70,10 @@ def create_app(ops: DockerOps, *, token: str, projects_root: Path, projects_root
                     log.warning("stopped executions with expired grants: %s", expired)
             except Exception:  # noqa: BLE001 - keep reaping
                 log.exception("reaper pass failed")
+            try:
+                logins.reap()
+            except Exception:  # noqa: BLE001 - keep reaping
+                log.exception("login reaper pass failed")
 
     @asynccontextmanager
     async def lifespan(_: FastAPI):
@@ -96,6 +111,14 @@ def create_app(ops: DockerOps, *, token: str, projects_root: Path, projects_root
     @app.exception_handler(CredentialMissing)
     async def credential(_: Request, exc: CredentialMissing) -> JSONResponse:
         return error(424, "auth_required", str(exc))
+
+    @app.exception_handler(LoginNotFound)
+    async def login_not_found(_: Request, exc: LoginNotFound) -> JSONResponse:
+        return error(404, "not_found", str(exc))
+
+    @app.exception_handler(LoginConflict)
+    async def login_conflict(_: Request, exc: LoginConflict) -> JSONResponse:
+        return error(409, "conflict", str(exc))
 
     @app.exception_handler(NotFound)
     async def not_found(_: Request, exc: NotFound) -> JSONResponse:
@@ -167,6 +190,32 @@ def create_app(ops: DockerOps, *, token: str, projects_root: Path, projects_root
     @app.get("/v1/credentials", dependencies=[Depends(authorized)])
     def credentials() -> dict[str, Any]:
         return {"credentials": ops.credentials()}
+
+    # Provider logins from the Dashboard (logins.py). Responses carry the login URL and device code only while
+    # the operator can use them; the code pasted into a Claude login is never returned or logged.
+    @app.post("/v1/logins", dependencies=[Depends(authorized)])
+    def start_login(body: LoginRequest) -> JSONResponse:
+        return JSONResponse(logins.start(body.provider, body.identity), status_code=201)
+
+    @app.get("/v1/logins", dependencies=[Depends(authorized)])
+    def finished_logins() -> dict[str, Any]:
+        return {"logins": logins.finished()}
+
+    @app.get("/v1/logins/{session}", dependencies=[Depends(authorized)])
+    def login_status(session: str) -> dict[str, Any]:
+        return logins.get(session)
+
+    @app.post("/v1/logins/{session}/code", dependencies=[Depends(authorized)])
+    def login_code(session: str, body: LoginCode) -> dict[str, Any]:
+        return logins.submit_code(session, body.code)
+
+    @app.post("/v1/logins/{session}/acknowledge", dependencies=[Depends(authorized)])
+    def login_acknowledge(session: str) -> dict[str, Any]:
+        return logins.acknowledge(session)
+
+    @app.delete("/v1/logins/{session}", dependencies=[Depends(authorized)])
+    def login_cancel(session: str) -> dict[str, Any]:
+        return logins.cancel(session)
 
     @app.get("/v1/images", dependencies=[Depends(authorized)])
     def images_view() -> dict[str, Any]:

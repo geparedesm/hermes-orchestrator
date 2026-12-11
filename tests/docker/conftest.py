@@ -50,7 +50,7 @@ def git_repo(path: Path) -> Path:
     return path
 
 
-TEST_IDENTITIES = ("hotest", "bogus", "empty", "refresh")
+TEST_IDENTITIES = ("hotest", "bogus", "empty", "refresh", "weblogin")
 
 
 @pytest.fixture(scope="session")

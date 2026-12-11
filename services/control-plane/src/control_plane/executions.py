@@ -897,7 +897,7 @@ class Executions:
         assert task is not None
         if TaskState(task["state"]) in ACTIVE_STATES:
             self.tasks.transition(uow, task, TaskState.AUTH_REQUIRED, trigger=Trigger.SYSTEM, actor="control-plane",
-                                  reason=f"{identity} needs re-authentication (make auth-{row['provider']})")
+                                  reason=f"{identity} needs re-authentication (log in from Dashboard → Agents, or make auth-{row['provider']})")
             uow.cur.execute("UPDATE tasks SET waiting_on_credential = %s WHERE id = %s", (identity, task["id"]))
         else:
             record_event(uow.cur, "AUTH_REQUIRED", actor="control-plane", project_id=row["project_id"], task_id=row["task_id"],

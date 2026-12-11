@@ -283,6 +283,9 @@
     image: "M5 3h14a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2zM8.5 10a1.5 1.5 0 1 0 0-3 1.5 1.5 0 0 0 0 3zM21 15l-5-5L5 21",
     maximize: "M15 3h6v6M9 21H3v-6M21 3l-7 7M3 21l7-7", download: "M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4M7 10l5 5 5-5M12 15V3",
     message: "M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z",
+    login: "M15 3h4a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2h-4M10 17l5-5-5-5M15 12H3",
+    external: "M15 3h6v6M10 14 21 3M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6",
+    copy: "M10 8h10a2 2 0 0 1 2 2v10a2 2 0 0 1-2 2H10a2 2 0 0 1-2-2V10a2 2 0 0 1 2-2zM4 16a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2",
   };
   function Icon(props) {
     return h("svg", { className: cx("orch-icon", props.className), viewBox: props.name === "wrench" ? "0 0 14 14" : "0 0 24 24", width: props.size || 16, height: props.size || 16,
@@ -826,7 +829,7 @@
       case "BLOCKED": return "The agents could not continue. Read the reason, then retry it (or revise the request from chat).";
       case "PAUSED": return "Paused by a person. Resume it when you are ready.";
       case "PAUSED_BUDGET": return "It used up its budget. Raise it here (Raise budget), then approve the increase: the task resumes on its own.";
-      case "AUTH_REQUIRED": return "A provider login expired. On your Mac run make auth-claude or make auth-codex.";
+      case "AUTH_REQUIRED": return "A provider login expired. Log in again under System → Agents; the task resumes on its own.";
       case "FAILED": return "It failed. Retry it to start again from where it stopped.";
       default: return null;
     }
@@ -1001,6 +1004,105 @@
       error ? h("div", { className: "orch-alert" }, error) : null);
   }
 
+  // Log an agent in from here (docs/design/web-login.md). The platform runs the provider's own login in an isolated
+  // container: Claude shows a sign-in page whose code is pasted back here; Codex shows a one-time device code that is
+  // approved on the provider's page. The login is saved in the agent's protected volume and waiting tasks resume.
+  const LOGIN_ACTIVE = { STARTING: true, WAITING: true, VERIFYING: true };
+  const LOGIN_SITE = { claude: "Claude", codex: "ChatGPT" };
+  function LoginPanel(props) {
+    const provider = props.provider;
+    const site = LOGIN_SITE[provider] || capital(provider);
+    const [login, setLogin] = useState(null);
+    const [busy, setBusy] = useState(false);
+    const [error, setError] = useState(null);
+    const [code, setCode] = useState("");
+    const [copied, setCopied] = useState(false);
+    const [now, setNow] = useState(Date.now());
+    const base = "/agents/" + provider + "/login";
+    const active = login && LOGIN_ACTIVE[login.state];
+    useEffect(function () {
+      if (!active) return undefined;
+      let stopped = false;
+      const timer = setInterval(function () {
+        setNow(Date.now());
+        api(base + "/" + login.id).then(function (next) {
+          if (stopped) return;
+          setLogin(next);
+          if (next.state === "SUCCEEDED" && props.done) props.done();
+        }).catch(function (e) { if (!stopped) setError(message(e)); });
+      }, 2000);
+      return function () { stopped = true; clearInterval(timer); };
+    }, [active, login && login.id]);
+    function run(promise) {
+      setBusy(true); setError(null);
+      return promise.then(setLogin).catch(function (e) { setError(message(e)); }).finally(function () { setBusy(false); });
+    }
+    function start() { setCode(""); setCopied(false); run(post(base, {})); }
+    function submit(e) {
+      if (e) e.preventDefault();
+      if (code.trim()) run(post(base + "/" + login.id + "/code", { code: code.trim() })).then(function () { setCode(""); });
+    }
+    function cancel() { run(api(base + "/" + login.id, { method: "DELETE" })); }
+    function copy() {
+      if (navigator.clipboard) navigator.clipboard.writeText(login.user_code).then(function () { setCopied(true); });
+    }
+    const left = login && login.expires_at ? Math.max(0, Math.round((new Date(login.expires_at).getTime() - now) / 1000)) : 0;
+    const clock = Math.floor(left / 60) + ":" + String(left % 60).padStart(2, "0");
+    const errorLine = error ? h("div", { className: "orch-alert" }, h(Icon, { name: "alert" }), error) : null;
+
+    if (!login || (login.state === "FAILED" && login.reason === "CANCELLED")) {
+      return h("div", { className: "orch-stack orch-login" },
+        h("p", { className: "orch-small orch-muted" }, props.relogin
+          ? "Sign in with another " + site + " account, or renew this one. Running work is not interrupted."
+          : "This agent has no verified login. Sign in with your " + site + " plan; waiting tasks resume on their own."),
+        h("div", null, h(Button, { small: true, kind: "primary", icon: "login", disabled: busy, onClick: start }, busy ? "Starting…" : "Log in to " + site)),
+        errorLine);
+    }
+    if (login.state === "SUCCEEDED") {
+      return h("div", { className: "orch-stack orch-login" },
+        h("div", { className: "orch-login-ok" }, h(Icon, { name: "check" }), "Connected. Waiting tasks resume on their own."));
+    }
+    if (login.state === "FAILED") {
+      return h("div", { className: "orch-stack orch-login" },
+        h("div", { className: "orch-alert" }, h(Icon, { name: "alert" }), login.message || "The login did not finish."),
+        h("div", null, h(Button, { small: true, kind: "primary", disabled: busy, onClick: start }, "Try again")), errorLine);
+    }
+    const cancelButton = h(Button, { small: true, disabled: busy, onClick: cancel }, "Cancel");
+    if (login.state === "STARTING") {
+      return h("div", { className: "orch-stack orch-login" },
+        h("div", { className: "orch-loading" }, h("span", { className: "orch-spinner" }), "Preparing the login…"),
+        h("div", null, cancelButton), errorLine);
+    }
+    if (login.state === "VERIFYING") {
+      return h("div", { className: "orch-stack orch-login" },
+        h("div", { className: "orch-loading" }, h("span", { className: "orch-spinner" }), "Checking the code with " + site + "…"),
+        errorLine);
+    }
+    const open = h("a", { className: "orch-btn orch-btn-primary orch-btn-sm", href: login.url, target: "_blank", rel: "noopener noreferrer" },
+      "Open the " + site + " sign-in page", h(Icon, { name: "external", size: 14 }));
+    if (login.needs_code) {
+      return h("form", { className: "orch-stack orch-login", onSubmit: submit },
+        h("ol", { className: "orch-login-steps" },
+          h("li", null, h("span", null, "Sign in and allow access."), h("div", null, open)),
+          h("li", null, h("label", { className: "orch-stack" }, h("span", null, "Paste the code the page shows."),
+            h("input", { className: "orch-input orch-login-code", value: code, autoComplete: "off", spellCheck: false,
+              placeholder: "Code from the sign-in page", onChange: function (e) { setCode(e.target.value); }, disabled: busy })))),
+        h("div", { className: "orch-row" }, h(Button, { small: true, kind: "primary", type: "submit", disabled: busy || !code.trim() }, "Confirm"),
+          cancelButton, h("span", { className: "orch-small orch-muted orch-right" }, "Expires in " + clock)),
+        errorLine);
+    }
+    return h("div", { className: "orch-stack orch-login" },
+      h("ol", { className: "orch-login-steps" },
+        h("li", null, h("span", null, "Open the page and sign in."), h("div", null, open)),
+        h("li", null, h("span", null, "Enter this one-time code."),
+          h("div", { className: "orch-row" }, h("code", { className: "orch-login-device" }, login.user_code),
+            h(Button, { small: true, icon: copied ? "check" : "copy", onClick: copy }, copied ? "Copied" : "Copy")))),
+      h("div", { className: "orch-row" }, h("span", { className: "orch-spinner" }),
+        h("span", { className: "orch-small orch-muted" }, "Waiting for your approval · expires in " + clock),
+        h("span", { className: "orch-right" }, cancelButton)),
+      errorLine);
+  }
+
   function AgentCard(props) {
     const a = props.agent;
     const [busy, setBusy] = useState(false);
@@ -1010,6 +1112,9 @@
     const st = AGENT_STATUS[a.status] || [a.status, "muted"];
     const modelOptions = a.model_options || [];
     const authReady = a.login === "READY";
+    // A login that just succeeded: the card switches to usage at once, so the confirmation stays on it.
+    const [connected, setConnected] = useState(false);
+    function loggedIn() { setConnected(true); if (props.done) props.done(); }
     function toggle() {
       setBusy(true); setError(null);
       post("/agents/" + a.provider + "/" + (a.enabled ? "pause" : "resume"), {}).then(props.done)
@@ -1027,8 +1132,9 @@
         h("strong", null, capital(a.provider)),
         h("span", { className: "orch-muted orch-small" }, a.running ? a.running + " running" : "idle"),
         h(Pill, { tone: st[1], className: "orch-right" }, st[0])),
-      !authReady ? h("div", { className: "orch-alert orch-agent-auth" },
-        "No hay una sesión verificada. Ejecuta make auth-" + a.provider + " y vuelve a cargar el dashboard.") : null,
+      !authReady ? h(LoginPanel, { provider: a.provider, done: loggedIn }) : null,
+      authReady && connected ? h("div", { className: "orch-login-ok orch-login" }, h(Icon, { name: "check" }),
+        "Connected. Waiting tasks resume on their own.") : null,
       authReady ? h("div", { className: "orch-stack orch-agent-controls" },
         h(UsageMeter, { label: "Session", window: a.session, agent: a.provider }),
         h(UsageMeter, { label: "This week", window: a.week, agent: a.provider }),
@@ -1044,6 +1150,8 @@
               onKeyDown: function (e) { if (e.key === "Enter") saveModel(); }, disabled: savingModel })),
         h("div", { className: "orch-muted orch-small" }, a.model_catalog_status === "CATALOG" ? "Models this agent offers" : a.model_catalog_status === "OBSERVED" ? "Models reported by completed runs" : "Model catalog unavailable until this agent reports a model"),
         h(Button, { small: true, kind: "primary", disabled: savingModel || model === (a.model || "") , onClick: saveModel }, savingModel ? "Saving…" : "Save model")) : null,
+      authReady ? h("details", null, h("summary", { className: "orch-disclosure" }, "Account"),
+        h(LoginPanel, { provider: a.provider, done: loggedIn, relogin: true })) : null,
       h("details", null, h("summary", { className: "orch-disclosure" }, "Models by role"),
         h("div", { className: "orch-stack" }, MODEL_ROLES.map(function (role) {
           return h(RoleModel, { key: role[0], agent: a, role: role, done: props.done });
@@ -1056,8 +1164,7 @@
       open ? h("div", { className: "orch-stack" },
         h("strong", null, "Connect an agent"),
         h("p", { className: "orch-muted orch-small" }, "Log in once with your plan; the login stays in its own protected volume."),
-        h("code", { className: "orch-code" }, "make auth-claude"), h("code", { className: "orch-code" }, "make auth-codex"),
-        h("p", { className: "orch-muted orch-small" }, "Run one in the platform folder. Logging in from here is coming next."),
+        h("p", { className: "orch-muted orch-small" }, "Use Log in on the agent's card, or Account to change it. From a terminal: make auth-claude or make auth-codex."),
         h(Button, { small: true, onClick: function () { setOpen(false); } }, "Close"))
         : h("button", { type: "button", className: "orch-agentcard-addbtn", onClick: function () { setOpen(true); } },
           h(Icon, { name: "plus", size: 18 }), h("span", null, "Connect an agent")));
