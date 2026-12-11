@@ -31,7 +31,7 @@ make auth-claude IDENTITY=default
 docker compose exec -T control-plane ho quota refresh
 ```
 
-Complete the provider's browser flow in your terminal; do not paste credentials into chat. The pinned CLI stores its
+Or log in from Dashboard → System → Agents (the same login, run by Agent Manager; [web login](design/web-login.md)), then refresh quota. Complete the provider's browser flow in your terminal or the Dashboard; do not paste credentials into chat. The pinned CLI stores its
 saved login only in the provider credential volume. Bootstrap verification uses account status and no model request.
 Existing token-based execution continues until renewal; `PROFILE_REQUIRED` on a quota probe does not revoke inference
 access. Successful login clears old quota data and fences in-flight reads before polling resumes.

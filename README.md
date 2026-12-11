@@ -96,12 +96,16 @@ Details and security notes: [docs/hermes.md](docs/hermes.md).
 
 ## 5. Claude login
 
+From the Dashboard: **System → Agents → Log in to Claude**, open the sign-in page, and paste the code it shows. From a terminal:
+
 ```bash
-make auth-claude                          # claude setup-token: authorize in the browser, paste the printed token
+make auth-claude                          # claude auth login --claudeai: authorize in the browser, paste the code
 ho auth status
 ```
 
 ## 6. Codex login
+
+From the Dashboard: **System → Agents → Log in to ChatGPT**, then enter the one-time code on the page it opens. From a terminal:
 
 ```bash
 make auth-codex                           # codex login --device-auth: enter the code at the ChatGPT URL
@@ -277,7 +281,7 @@ Credentials, Redis, workers, and test environments are never backed up. Schedule
 
 | Symptom | What to do |
 | --- | --- |
-| A task waits in `AUTH_REQUIRED` | `make auth-claude` or `make auth-codex`, then `ho auth status` |
+| A task waits in `AUTH_REQUIRED` | Log in again under Dashboard → System → Agents (the task resumes by itself), or `make auth-claude` / `make auth-codex`, then `ho auth status` |
 | A task is `PAUSED_BUDGET` | `ho task budget T-1` to see it; `ho task budget T-1 --add agent_launches=10` and approve |
 | A task is `BLOCKED` | Use **Resolve with Hermes** in the Dashboard or `ho task repair T-1` to diagnose and attempt recovery. Human approvals and allowance limits still apply. `ho task inspect T-1` and `ho task events T-1` show the evidence. |
 | `ho recovery status` shows `DEGRADED` | `docker compose ps`; restart the failing service (`docker compose up -d --wait`); work waits instead of failing |
