@@ -1079,6 +1079,47 @@ def test_a_new_subtask_may_depend_on_an_accepted_one_the_plan_leaves_out(api, se
     assert actions(services, task)[-1][2].startswith("the plan is unchanged")  # the same short plan is not a new version
 
 
+def test_a_fix_subtask_added_after_integration_starts_from_the_accepted_work(api, services, agents, repo, task):
+    """T-7 (perk-pass): after a failed Quality Gate the plan added backend_fix with no dependencies; its workspace started
+    from the task's base (the scaffold), without the accepted files it had to fix."""
+    plan_and_start(services, agents, task)
+    develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0])
+    assert q(services, "SELECT integration_sha FROM git_changes")[0]["integration_sha"]
+    # Stand-in for the gate failure: verification over, the task back with the orchestrator, every subtask accepted.
+    for execution in active(services, task, "TESTER") + active(services, task, "REVIEWER"):
+        agents.finish_agent(str(execution["id"]), b"", exit_code=1)
+    q(services, "UPDATE verifications SET state = 'ERROR' WHERE state IN ('PREPARING', 'RUNNING')")
+    q(services, "UPDATE executions SET state = 'CANCELLED' WHERE state = 'RUNNING'")
+    q(services, "UPDATE tasks SET state = 'FIX_REQUIRED', step_requested = true WHERE key = %s", task)
+    services.scheduler.run_once()
+    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item("fix")]},
+         {"type": "REQUEST_EXECUTION", "subtask": "fix", "provider": "codex"})
+    [dev] = active(services, task, "DEVELOPER")
+    assert dev["subtask_id"] == subtasks(services, task)["fix"]["id"]
+    assert (repo.parent / dev["workspace"] / "a.py").read_text() == "a = 1\n"
+
+
+def test_a_blocked_subtask_given_new_dependencies_starts_a_fresh_workspace_on_them(api, services, agents, repo, task):
+    """T-7 (perk-pass): plan v10 made the blocked backend_fix depend on the accepted work, and its next attempt reused
+    the workspace on the scaffold."""
+    plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
+    develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0])
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "b", "provider": "codex"})
+    [dev] = active(services, task, "DEVELOPER")
+    assert not (repo.parent / dev["workspace"] / "a.py").exists()
+    answer(services, agents, dev["id"], {**DONE, "status": "blocked", "summary": "Stopped.", "changed_files": [],
+                                         "blocked_reason": "a.py is not in my workspace"})
+    assert subtasks(services, task)["b"]["state"] == "BLOCKED"
+    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item("b", depends_on=["a"])]},
+         {"type": "REQUEST_EXECUTION", "subtask": "b", "provider": "codex"})
+    assert actions(services, task)[-1][:2] == ("REQUEST_EXECUTION", "ACCEPTED"), actions(services, task)[-3:]
+    [retry] = active(services, task, "DEVELOPER")
+    assert retry["workspace"] != dev["workspace"]
+    assert (repo.parent / retry["workspace"] / "a.py").read_text() == "a = 1\n"
+
+
 def test_a_kept_accepted_subtask_still_counts_for_dependency_cycles(api, services, agents, repo, task):
     plan_and_start(services, agents, task, plan_item("b"), plan_item("a", depends_on=["b"]), start="b")
     develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"b.py": "b = 1\n"})
