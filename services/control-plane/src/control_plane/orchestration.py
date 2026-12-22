@@ -1090,9 +1090,18 @@ class Orchestration:
             existing = current.get(key)
             if existing is not None:
                 title, description = item.get("title", existing["title"])[:200], (item.get("description") or existing["description"])[:8000]
-                if existing["state"] == "BLOCKED" and (title != existing["title"] or description != existing["description"]):
+                uow.cur.execute("SELECT x.local_key FROM subtask_dependencies d JOIN subtasks x ON x.id = d.depends_on_subtask_id "
+                                "WHERE d.subtask_id = %s", (existing["id"],))
+                rebased = sorted(r["local_key"] for r in uow.cur.fetchall()) != sorted(graph[key])
+                if existing["state"] == "BLOCKED" and (title != existing["title"] or description != existing["description"] or rebased):
                     # A revised assignment is a new attempt: the subtask becomes ready again once its dependencies are met.
                     self._set_subtask(uow, existing, "PENDING", None)
+                    if rebased:
+                        # New dependencies mean a new starting point: the next attempt gets a fresh workspace on them. Reusing
+                        # the old one kept T-7-7 (perk-pass) on the scaffold after its plan made it depend on the accepted
+                        # work. Only then: a blocked developer's commits are never collected, so the stored head cannot tell
+                        # an empty workspace from one with partial work worth keeping for a revised description.
+                        self._retire_workspace(uow, existing)
                     self._event(uow, task, "SUBTASK_UNBLOCKED", f"{existing['key']}: its assignment changed in the new plan; ready for a new attempt")
                 uow.cur.execute("UPDATE subtasks SET plan_version = %s, title = %s, description = %s, estimated_scope = %s, "
                                 "risk = %s, preferred_provider = %s, updated_at = now() WHERE id = %s",
@@ -1668,6 +1677,18 @@ class Orchestration:
                         "JOIN workspaces w ON w.id = x.workspace_id WHERE d.subtask_id = %s AND w.collected_at IS NOT NULL "
                         "ORDER BY x.key", (subtask["id"],))
         heads = [f"refs/hermes/workspaces/{r['name']}" for r in uow.cur.fetchall()]
+        if not heads:
+            uow.cur.execute("SELECT integration_sha FROM git_changes WHERE task_id = %s", (task["id"],))
+            changes = uow.cur.fetchone()
+            if changes and changes["integration_sha"]:
+                # A subtask added once the accepted work was integrated (a fix after a failed Quality Gate) starts from that
+                # work, not from the task's base: T-7 (perk-pass) gave its backend fix only the scaffold, without the
+                # files to fix. Independent subtasks of a plan not yet integrated still start from the base, in parallel.
+                uow.cur.execute("SELECT w.name FROM subtasks s JOIN workspaces w ON w.id = s.workspace_id "
+                                "WHERE s.task_id = %s AND s.id <> %s AND s.state IN ('ACCEPTED', 'INTEGRATED') "
+                                "AND w.collected_at IS NOT NULL AND w.head_sha IS DISTINCT FROM w.base_sha "
+                                "ORDER BY w.created_at", (task["id"], subtask["id"]))
+                heads = [f"refs/hermes/workspaces/{r['name']}" for r in uow.cur.fetchall()]
         if not heads:
             return None, None, []
         if len(heads) == 1:
