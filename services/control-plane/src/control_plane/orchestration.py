@@ -1096,12 +1096,11 @@ class Orchestration:
                 if existing["state"] == "BLOCKED" and (title != existing["title"] or description != existing["description"] or rebased):
                     # A revised assignment is a new attempt: the subtask becomes ready again once its dependencies are met.
                     self._set_subtask(uow, existing, "PENDING", None)
-                    uow.cur.execute("SELECT base_sha, head_sha FROM workspaces WHERE id = %s", (existing["workspace_id"],))
-                    ws = uow.cur.fetchone()
-                    if rebased or (ws and ws["head_sha"] in (None, ws["base_sha"])):
-                        # New dependencies mean a new starting point, and a workspace without commits holds nothing to
-                        # keep: the next attempt gets a fresh workspace on the current dependencies. Reusing the old one kept
-                        # T-7-7 (perk-pass) on the scaffold after its plan made it depend on the accepted work.
+                    if rebased:
+                        # New dependencies mean a new starting point: the next attempt gets a fresh workspace on them. Reusing
+                        # the old one kept T-7-7 (perk-pass) on the scaffold after its plan made it depend on the accepted
+                        # work. Only then: a blocked developer's commits are never collected, so the stored head cannot tell
+                        # an empty workspace from one with partial work worth keeping for a revised description.
                         self._retire_workspace(uow, existing)
                     self._event(uow, task, "SUBTASK_UNBLOCKED", f"{existing['key']}: its assignment changed in the new plan; ready for a new attempt")
                 uow.cur.execute("UPDATE subtasks SET plan_version = %s, title = %s, description = %s, estimated_scope = %s, "
