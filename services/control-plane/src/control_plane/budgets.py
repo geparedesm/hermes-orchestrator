@@ -19,6 +19,9 @@ from .events import record_event
 
 # Provider units reserved per agent execution until its real usage is known (tokens).
 DEFAULT_USAGE_RESERVATION = 200_000
+# The least runtime a launch must still have: below it the task pauses for budget instead of starting an execution whose
+# grant would expire within minutes (T-7, perk-pass: a tester given the last 3 minutes failed as "verification failed").
+MIN_LAUNCH_MINUTES = 10
 COUNTERS = ("runtime_minutes", "agent_launches", "retries", "review_cycles", "subtasks", "provider_usage_units")
 
 
@@ -84,7 +87,7 @@ def reserve(uow: UnitOfWork, task: Row, *, agent: bool, retry: bool = False, tim
     limits, consumed, reserved = budget["limits"], dict(budget["consumed"]), dict(budget.get("reserved") or {})
     reservation = {"agent_launches": 1, **({"retries": 1} if retry else {}),
                    **({"provider_usage_units": usage_estimate} if agent else {})}
-    blocked = _blocking(task, limits, consumed, reserved, reservation)
+    blocked = _blocking(task, limits, consumed, reserved, reservation, timeout_minutes=timeout_minutes)
     if blocked is not None:
         raise BudgetExhausted(blocked[1])
     remaining = timeout_minutes
@@ -153,8 +156,13 @@ def usage_units(units: dict[str, Any]) -> int:
     return int(sum(int(units.get(k) or 0) for k in ("input_tokens", "output_tokens", "cache_creation_input_tokens")))
 
 
+def _launch_minutes(timeout_minutes: int | None) -> int:
+    """The runtime a launch needs left: MIN_LAUNCH_MINUTES, or its whole timeout when that is shorter."""
+    return min(MIN_LAUNCH_MINUTES, timeout_minutes) if timeout_minutes else MIN_LAUNCH_MINUTES
+
+
 def _blocking(task: Row, limits: dict[str, Any], consumed: dict[str, Any], reserved: dict[str, Any],
-              reservation: dict[str, int]) -> tuple[str, str] | None:
+              reservation: dict[str, int], *, timeout_minutes: int | None = None) -> tuple[str, str] | None:
     """(counter, message) for the first limit a launch with `reservation` would exceed, or None."""
     for counter, amount in reservation.items():
         limit = limits.get(counter)
@@ -164,8 +172,13 @@ def _blocking(task: Row, limits: dict[str, Any], consumed: dict[str, Any], reser
             used = int(consumed.get(counter, 0)) + int(reserved.get(counter, 0)) + amount
         if limit is not None and used > int(limit):
             return counter, f"{task['key']} would exceed its {counter} budget ({limit})"
-    if limits.get("runtime_minutes") and float(limits["runtime_minutes"]) - runtime_minutes(task) <= 0:
-        return "runtime_minutes", f"{task['key']} used its {limits['runtime_minutes']} minutes of runtime"
+    if limits.get("runtime_minutes"):
+        left = float(limits["runtime_minutes"]) - runtime_minutes(task)
+        if left <= 0:
+            return "runtime_minutes", f"{task['key']} used its {limits['runtime_minutes']} minutes of runtime"
+        if left < _launch_minutes(timeout_minutes):
+            return "runtime_minutes", (f"{task['key']} has {left:.0f} of its {limits['runtime_minutes']} minutes of runtime left, "
+                                       f"less than the {_launch_minutes(timeout_minutes)} a launch needs")
     return None
 
 
@@ -191,8 +204,8 @@ def still_blocking(uow: UnitOfWork, task: Row) -> str | None:
     limit = budget["limits"].get(counter)
     if limit is None:
         return None
-    if counter == "runtime_minutes":
-        return counter if runtime_minutes(task) >= float(limit) else None
+    if counter == "runtime_minutes":  # as at admission: a launch needs MIN_LAUNCH_MINUTES left
+        return counter if float(limit) - runtime_minutes(task) < MIN_LAUNCH_MINUTES else None
     # As at admission (_blocking): launches are charged immediately; other counters also count what running work reserved.
     used = int(budget["consumed"].get(counter, 0))
     if counter != "agent_launches":

@@ -175,3 +175,27 @@ def test_resume_counts_what_running_work_reserved(api, services, agents, task):
                 "reserved = jsonb_set(reserved, '{retries}', '1') WHERE task_id = (SELECT id FROM tasks WHERE key = %s)", task)
     refused = api.post(f"/v1/tasks/{task}/resume")  # 5 used + 1 reserved: the next retry does not fit
     assert refused.status_code == 409 and "retries" in refused.text
+
+
+def test_a_launch_needs_some_runtime_left(api, services, agents, task):
+    """T-7 (perk-pass): with 3 minutes of runtime left a tester was launched with a 3-minute grant, died when it
+    expired, and the task read it as a failed verification. Too little runtime now refuses the launch."""
+    q(services, "UPDATE tasks SET started_at = now() - interval '115 minutes', waited_seconds = 0 WHERE key = %s", task)
+    q(services, "UPDATE budgets SET limits = limits || '{\"runtime_minutes\": 120}' "
+                "WHERE task_id = (SELECT id FROM tasks WHERE key = %s)", task)
+    with services.ctx.unit_of_work() as uow:
+        with pytest.raises(budgets.BudgetExhausted, match="minutes of runtime left"):
+            budgets.reserve(uow, row(services, task), agent=True, timeout_minutes=60)
+        # A launch shorter than the minimum only needs its own timeout.
+        reservation, timeout = budgets.reserve(uow, row(services, task), agent=False, timeout_minutes=3)
+        assert timeout == 3
+        budgets.release(uow, row(services, task), reservation, refund_launch=True)
+    with services.ctx.unit_of_work() as uow:
+        task_row = {**row(services, task), "state_reason": f"{task} has 5 of its 120 minutes of runtime left"}
+        assert budgets.still_blocking(uow, task_row) == "runtime_minutes"  # a pause holds until a launch fits
+    q(services, "UPDATE budgets SET limits = limits || '{\"runtime_minutes\": 180}' "
+                "WHERE task_id = (SELECT id FROM tasks WHERE key = %s)", task)
+    with services.ctx.unit_of_work() as uow:
+        assert budgets.still_blocking(uow, task_row) is None
+        reservation, timeout = budgets.reserve(uow, row(services, task), agent=True, timeout_minutes=60)
+        assert timeout == 60
