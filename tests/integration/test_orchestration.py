@@ -632,6 +632,19 @@ def test_a_preemptive_block_does_not_cancel_work_started_in_the_same_step(api, s
     assert actions(services, task)[-1][1] == "REJECTED"
 
 
+def test_a_block_reported_while_other_work_runs_is_refused(api, services, agents, repo, task):
+    """T-7 (perk-pass): a step that still saw the budget as used up blocked the task while the developer launch the
+    person's budget raise had released was starting; the developer's finished work was then lost."""
+    plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
+    assert active(services, task, "DEVELOPER")
+    q(services, "UPDATE tasks SET step_requested = true")
+    services.scheduler.run_once()
+    step(services, agents, task, {"type": "REPORT_BLOCKED", "text": "the launch budget is used up"})
+    assert state(api, task) == "RUNNING" and active(services, task, "DEVELOPER")
+    assert actions(services, task)[-1][:2] == ("REPORT_BLOCKED", "REJECTED")
+    assert "work is running or waiting to launch" in actions(services, task)[-1][2]
+
+
 def test_a_retried_task_with_its_plan_accepted_is_integrated_without_asking(api, services, agents, repo, task):
     plan_and_start(services, agents, task)
     [dev] = active(services, task, "DEVELOPER")
@@ -649,6 +662,34 @@ def test_a_retried_task_with_its_plan_accepted_is_integrated_without_asking(api,
     assert len(executions(services, task, "ORCHESTRATOR")) == steps_before  # no step was needed
     [row] = q(services, "SELECT step_requested FROM tasks WHERE key = %s", task)
     assert row["step_requested"] is False
+
+
+def test_a_retried_task_whose_gate_failed_since_its_last_acceptance_asks_for_a_step(api, services, agents, repo, task):
+    """T-7 (perk-pass): retried after its gate failed, with nothing accepted since, the task was integrated and verified
+    again without a step: a verification and its reviews spent on the failed commit."""
+    plan_and_start(services, agents, task)
+    [dev] = active(services, task, "DEVELOPER")
+    develop(services, agents, repo, dev, {"a.py": "print('hello')\n"})
+    [rev] = active(services, task, "REVIEWER")
+    review_verdict(services, agents, rev)
+    for execution in active(services, task, "TESTER") + active(services, task, "REVIEWER"):
+        agents.finish_agent(str(execution["id"]), b"", exit_code=1)
+    # Stand-ins: the gate failed after the acceptance, and the task was blocked with its findings open.
+    q(services, "UPDATE verifications SET state = 'ERROR' WHERE state IN ('PREPARING', 'RUNNING')")
+    q(services, "UPDATE executions SET state = 'CANCELLED' WHERE state = 'RUNNING'")
+    q(services, "INSERT INTO quality_gate_evaluations (id, task_id, commit_sha, config_hash, policy_version, risk, requirements, "
+      "residual_risk, outcome) SELECT gen_random_uuid(), id, 'abc', 'h', 'p', 'MEDIUM', %s::jsonb, 'r', 'FAIL' FROM tasks "
+      "WHERE key = %s", json.dumps([{"name": "requirements", "detail": "unmet: README.md was not updated", "status": "FAIL"}]),
+      task)
+    with services.ctx.unit_of_work() as uow:
+        services.tasks.transition(uow, services.tasks.get(uow, task, lock=True), S.BLOCKED, trigger=Trigger.SYSTEM,
+                                  actor="control-plane", reason="stalled")
+    verifications_before = q(services, "SELECT count(*) AS n FROM verifications")[0]["n"]
+    api.post(f"/v1/tasks/{task}/retry")
+    services.scheduler.run_once()
+    assert state(api, task) == "PLANNING"
+    assert active(services, task, "ORCHESTRATOR")  # the orchestrator decides how to fix the findings
+    assert q(services, "SELECT count(*) AS n FROM verifications")[0]["n"] == verifications_before
 
 
 def test_a_revision_is_planned_before_an_accepted_plan_is_integrated(api, services, agents, repo, task):

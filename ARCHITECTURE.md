@@ -173,7 +173,7 @@ The action proposal vocabulary is closed. Each action has a JSON Schema defined 
 | `REQUEST_APPROVAL` | Opens an action-bound approval request (for example, scope expansion). |
 | `PROPOSE_KNOWLEDGE` | Adds a knowledge item with trust state `HYPOTHESIS` or `OBSERVED`. |
 | `SUBMIT_FOR_QUALITY_GATE` | Asks the control plane to evaluate the Quality Gate. |
-| `REPORT_BLOCKED` | Moves the task to `BLOCKED` with a structured reason. |
+| `REPORT_BLOCKED` | Moves the task to `BLOCKED` with a structured reason. Refused while other work of the task runs or waits to launch (its result triggers the next step). |
 | `WAIT` | Takes no action until the next event. |
 
 Claude cannot grant capabilities, change budgets, approve, merge, or mark a task `READY_FOR_MERGE` or `DONE`. Those transitions belong to the control plane (see DATA_MODEL §4).
