@@ -575,7 +575,8 @@ class Orchestration:
         plan_current = bool(uow.cur.fetchone()["current"])  # type: ignore[index]  # no revision waits to be planned
         if task["state"] == S.PLANNING and task["current_plan_version"] and plan_current:
             subtasks = self._subtasks(uow, task)
-            if subtasks and all(x["state"] in ("ACCEPTED", "INTEGRATED", "CANCELLED") for x in subtasks):
+            if (subtasks and all(x["state"] in ("ACCEPTED", "INTEGRATED", "CANCELLED") for x in subtasks)
+                    and not self._gate_failed_since_acceptance(uow, task)):
                 # Back from a retry or resume with the whole plan accepted: nothing to decide, integrate it. The step
                 # request is consumed here; a failed integration asks for a step itself (_input).
                 self._event(uow, task, "INTEGRATION_REQUESTED", "every subtask of the plan is accepted; integrating without a step")
@@ -837,11 +838,7 @@ class Orchestration:
         if S(task["state"]) not in STEP_STATES or self._integration_due(uow, task):
             uow.cur.execute("UPDATE tasks SET orchestrator_failures = 0 WHERE id = %s", (task_id,))
             return
-        uow.cur.execute("SELECT 1 FROM executions WHERE task_id = %s AND state = ANY(%s) AND role <> 'ORCHESTRATOR' "
-                        "UNION ALL SELECT 1 FROM pending_launches WHERE task_id = %s UNION ALL "
-                        "SELECT 1 FROM verifications WHERE task_id = %s AND state IN ('PREPARING', 'RUNNING') LIMIT 1",
-                        (task["id"], list(ACTIVE), task["id"], task["id"]))
-        if uow.cur.fetchone() is not None:
+        if self._in_flight(uow, task):
             uow.cur.execute("UPDATE tasks SET orchestrator_failures = 0 WHERE id = %s", (task_id,))
             return  # something is in flight; its result will trigger the next step
         self._event(uow, task, "STEP_STALLED", "your last step left nothing running" + (" (some actions were rejected)" if rejected
@@ -854,6 +851,14 @@ class Orchestration:
             self._move(uow, task, S.BLOCKED, reason=f"{failures} orchestrator steps in a row left nothing running")
         else:
             uow.cur.execute("UPDATE tasks SET step_requested = true WHERE id = %s", (task["id"],))
+
+    def _in_flight(self, uow: UnitOfWork, task: Row) -> bool:
+        """Work besides the orchestrator's own step is running or waiting to launch: its result triggers the next step."""
+        uow.cur.execute("SELECT 1 FROM executions WHERE task_id = %s AND state = ANY(%s) AND role <> 'ORCHESTRATOR' "
+                        "UNION ALL SELECT 1 FROM pending_launches WHERE task_id = %s UNION ALL "
+                        "SELECT 1 FROM verifications WHERE task_id = %s AND state IN ('PREPARING', 'RUNNING') LIMIT 1",
+                        (task["id"], list(ACTIVE), task["id"], task["id"]))
+        return uow.cur.fetchone() is not None
 
     def _record_action(self, uow: UnitOfWork, task: Row, execution: Row, epoch: int, seq: int, action: dict[str, Any],
                        outcome: str, reason: str | None) -> None:
@@ -921,6 +926,12 @@ class Orchestration:
         if kind == "SUBMIT_FOR_QUALITY_GATE":
             return self._integrate_if_ready(uow, task, explicit=True)
         if kind == "REPORT_BLOCKED":
+            if self._in_flight(uow, task):
+                # T-7 (perk-pass): a step decided on a budget the person had just raised blocked the task while the launch
+                # that raise released was starting; its developer then finished "while the task was BLOCKED" and was lost.
+                # Waits for capacity, quota or budget are the platform's to report (it pauses the task for budget itself).
+                raise ValueError("work is running or waiting to launch for this task: its result triggers your next step; "
+                                 "report blocked only if that work fails")
             ready = [x["local_key"] for x in self._subtasks(uow, task) if x["state"] == "READY"]
             if ready and not self._refused_since_retry(uow, task, "REQUEST_EXECUTION"):
                 # T-50: blocked on a conflict the platform now reconciles, without ever asking to start the work.
@@ -2152,6 +2163,19 @@ class Orchestration:
         self._input(uow, task, f"{subtask['key']} is blocked: the review-cycle limit was reached", {"subtask": subtask["key"]})
 
     # ------------------------------------------------- integration and gate
+
+    def _gate_failed_since_acceptance(self, uow: UnitOfWork, task: Row) -> bool:
+        """The last Quality Gate failed and no subtask was accepted since: integrating again would verify, review and
+        fail the same work. T-7 (perk-pass) was retried with its gate findings still open and spent a verification on
+        the failed commit; a step decides instead (its context asks for fixes of the findings)."""
+        uow.cur.execute("SELECT outcome, evaluated_at FROM quality_gate_evaluations WHERE task_id = %s "
+                        "ORDER BY evaluated_at DESC LIMIT 1", (task["id"],))
+        evaluation = uow.cur.fetchone()
+        if evaluation is None or evaluation["outcome"] != "FAIL":
+            return False
+        uow.cur.execute("SELECT 1 FROM events WHERE task_id = %s AND type = 'SUBTASK_ACCEPTED' AND occurred_at > %s LIMIT 1",
+                        (task["id"], evaluation["evaluated_at"]))
+        return uow.cur.fetchone() is None
 
     def _integrate_if_ready(self, uow: UnitOfWork, task: Row, *, explicit: bool = False) -> str | None:
         subtasks = self._subtasks(uow, task)
