@@ -170,7 +170,7 @@ The action proposal vocabulary is closed. Each action has a JSON Schema defined 
 | `REQUEST_EXECUTION` | Queues a DEVELOPER, REVIEWER, or TESTER execution for a subtask with requested capabilities. |
 | `REQUEST_INTEGRATION` | Asks Git Service to integrate accepted subtask branches into the task integration branch. |
 | `ACCEPT_SUBTASK` / `REJECT_SUBTASK` | Records the orchestrator's assessment. Acceptance still requires review and test evidence. |
-| `REQUEST_APPROVAL` | Opens an action-bound approval request (for example, scope expansion). |
+| `REQUEST_APPROVAL` | Opens an action-bound approval request (for example, scope expansion). An approved request is recorded as used when the person decides it; while another request of the task is still open, a new one is rejected. |
 | `PROPOSE_KNOWLEDGE` | Adds a knowledge item with trust state `HYPOTHESIS` or `OBSERVED`. |
 | `SUBMIT_FOR_QUALITY_GATE` | Asks the control plane to evaluate the Quality Gate. |
 | `REPORT_BLOCKED` | Moves the task to `BLOCKED` with a structured reason. Refused while other work of the task runs or waits to launch (its result triggers the next step). |
