@@ -645,6 +645,32 @@ def test_a_block_reported_while_other_work_runs_is_refused(api, services, agents
     assert "work is running or waiting to launch" in actions(services, task)[-1][2]
 
 
+def test_the_orchestrator_can_ask_the_person_again_after_an_approved_request(api, services, agents, repo, task):
+    """T-8 (perk-pass): the person approved the orchestrator's question, the approval stayed APPROVED, and the next
+    REQUEST_APPROVAL hit the one-open-approval index: the step's result was never applied and the task hung."""
+    def ask(text):
+        q(services, "UPDATE tasks SET step_requested = true")
+        services.scheduler.run_once()
+        step(services, agents, task, {"type": "REQUEST_APPROVAL", "text": text})
+        assert state(api, task) == "APPROVAL_REQUIRED"
+        [approval] = q(services, "SELECT a.* FROM approvals a JOIN tasks t ON t.id = a.task_id WHERE t.key = %s "
+                                 "AND a.action = 'SCOPE_EXPANSION' AND a.state = 'PENDING'", task)
+        api.post(f"/v1/approvals/{approval['id']}/decision", {"decision": "APPROVE"})
+        assert state(api, task) == "RUNNING"
+        return approval["id"]
+
+    plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
+    first = ask("may I go on with both subtasks?")
+    [row] = q(services, "SELECT state FROM approvals WHERE id = %s", first)
+    assert row["state"] == "CONSUMED"
+    second = ask("may I also touch the README?")
+    q(services, "UPDATE approvals SET state = 'APPROVED', consumed_at = NULL WHERE id = %s", second)  # stand-in: approved before the fix
+    ask("one more question")
+    [row] = q(services, "SELECT state FROM approvals WHERE id = %s", second)
+    assert row["state"] == "CONSUMED"
+    assert [a[1] for a in actions(services, task) if a[0] == "REQUEST_APPROVAL"] == ["ACCEPTED"] * 3
+
+
 def test_a_retried_task_with_its_plan_accepted_is_integrated_without_asking(api, services, agents, repo, task):
     plan_and_start(services, agents, task)
     [dev] = active(services, task, "DEVELOPER")

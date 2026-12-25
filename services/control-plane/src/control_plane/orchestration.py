@@ -907,6 +907,15 @@ class Orchestration:
             return None
         if kind == "REQUEST_APPROVAL":
             config = self._config(uow, task)
+            # One open request per task and action: an earlier request the person already approved was applied
+            # when decided (the task resumed); record it as used. One still waiting is the person's to answer first.
+            uow.cur.execute("SELECT * FROM approvals WHERE task_id = %s AND action = 'SCOPE_EXPANSION' "
+                            "AND state IN ('PENDING', 'APPROVED') FOR UPDATE", (task["id"],))
+            for open_approval in uow.cur.fetchall():
+                if open_approval["state"] == "APPROVED" and (open_approval["subject"] or {}).get("kind") == "orchestrator_request":
+                    self.approvals.mark_applied(uow, open_approval)
+                else:
+                    raise Conflict(f"approval #{open_approval['number']} for this task is still open; wait for it")
             self.approvals.request(uow, action=ApprovalAction.SCOPE_EXPANSION, project_id=task["project_id"], task_id=task["id"],
                                    subject={"kind": "orchestrator_request", "text": (action.get("text") or "")[:2000]},
                                    config_hash=config["_hash"], summary=f"{task['key']}: {(action.get('text') or '')[:200]}",
@@ -2336,8 +2345,10 @@ class Orchestration:
         task = self._task(uow, approval["task_id"])
         uow.cur.execute("UPDATE assumptions SET status = %s WHERE approval_id = %s RETURNING id",
                         ("APPROVED" if approved else "REJECTED", approval["id"]))
-        if approved and uow.cur.fetchone() is not None:
-            self.approvals.mark_applied(uow, approval)  # the assumption is confirmed now; nothing uses the approval later
+        if approved and (uow.cur.fetchone() is not None or (approval["subject"] or {}).get("kind") == "orchestrator_request"):
+            # An assumption confirmed, or the orchestrator's question answered: nothing uses the approval later.
+            # (A plan expansion stays APPROVED until the plan it is bound to is resubmitted.)
+            self.approvals.mark_applied(uow, approval)
         if task["state"] != S.APPROVAL_REQUIRED:
             return
         if approved:
