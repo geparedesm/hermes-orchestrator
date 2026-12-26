@@ -78,6 +78,7 @@ def record_windows(uow: UnitOfWork, provider: str, identity: str, windows: list[
 
 
 QUOTA_FALLBACK_WAIT = timedelta(minutes=30)  # when the provider's own reset time is unknown
+CAPACITY_WAIT = timedelta(minutes=5)  # a model at capacity is tried again after this
 
 
 def routing_quota(uow: UnitOfWork, identity: str, *, now: datetime, max_age_seconds: int) -> dict[str, QuotaAvailability]:
@@ -111,6 +112,18 @@ def out_of_credit(uow: UnitOfWork, identity: str) -> dict[str, datetime]:
         if row["provider"] not in until and row["at"] + QUOTA_FALLBACK_WAIT > now:
             until[row["provider"]] = row["at"] + QUOTA_FALLBACK_WAIT
     return until
+
+
+def at_capacity(uow: UnitOfWork, identity: str) -> dict[str, datetime]:
+    """Agents whose model just refused work for lack of capacity, with the time to try again. Retrying at once hits the
+    same refusal and spends a launch each time (T-9: three refusals, six launches in 25 minutes). A later success clears it."""
+    uow.cur.execute("SELECT e.provider, max(e.ended_at) AS at FROM executions e WHERE e.failure_class = 'TRANSIENT' "
+                    "AND e.failure_reason ILIKE '%%at capacity%%' AND coalesce(e.provider_identity, 'default') = %s "
+                    "AND e.ended_at > now() - %s AND NOT EXISTS "
+                    "(SELECT 1 FROM executions s WHERE s.provider = e.provider AND coalesce(s.provider_identity, 'default') = %s "
+                    "AND s.state = 'SUCCEEDED' AND s.agent_run AND s.ended_at > e.ended_at) GROUP BY e.provider",
+                    (identity, CAPACITY_WAIT, identity))
+    return {r["provider"]: r["at"] + CAPACITY_WAIT for r in uow.cur.fetchall()}
 
 
 def default_model(uow: UnitOfWork, provider: str, role: str | None = None) -> str | None:

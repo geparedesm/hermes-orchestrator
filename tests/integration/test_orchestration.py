@@ -1541,6 +1541,32 @@ def test_when_both_agents_are_out_of_credit_steps_wait_without_blocking_the_task
     assert "is out of credit until" in q(services, "SELECT reason FROM pending_launches WHERE kind = 'STEP'")[0]["reason"]
 
 
+CAPACITY_RESULT = (b'{"type":"thread.started","thread_id":"t"}\n'
+                   b'{"type":"turn.failed","error":{"message":"Selected model is at capacity. Please try a different model."}}')
+
+
+def test_a_model_at_capacity_is_retried_later_in_the_same_workspace_and_only_a_few_times(api, services, agents, task):
+    """T-9 (perk-pass): each refusal went to the orchestrator as UNKNOWN and was retried at once, two launches a time."""
+    plan_and_start(services, agents, task)
+    [dev] = active(services, task, "DEVELOPER")
+    assert dev["provider"] == "codex"
+    workspace = dev["workspace"]
+    for _ in range(2):  # retries.transient
+        agents.finish_agent(str(dev["id"]), CAPACITY_RESULT, exit_code=1)
+        services.scheduler.run_once()
+        services.scheduler.run_once()
+        assert active(services, task, "DEVELOPER") + active(services, task, "ORCHESTRATOR") == []  # neither the same refusal again nor an orchestrator step
+        [pending] = q(services, "SELECT reason FROM pending_launches")
+        assert "codex's model is at capacity" in pending["reason"]
+        q(services, "UPDATE executions SET ended_at = ended_at - interval '6 minutes' WHERE failure_class = 'TRANSIENT'")
+        services.scheduler.run_once()
+        [dev] = active(services, task, "DEVELOPER")
+        assert dev["provider"] == "codex" and dev["workspace"] == workspace  # the uncommitted work is kept
+    agents.finish_agent(str(dev["id"]), CAPACITY_RESULT, exit_code=1)
+    services.scheduler.run_once()
+    assert subtasks(services, task)["a"]["state"] == "FIX_REQUIRED"  # now the orchestrator decides
+
+
 def test_missing_image_queues_without_budget_and_recovers_automatically(api, services, repo, agents):
     from control_plane.agentmgr import AgentManagerError
 
