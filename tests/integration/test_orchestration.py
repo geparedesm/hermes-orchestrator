@@ -1127,6 +1127,22 @@ def test_quality_gate_reasons_stay_in_view_until_fixed(api, services, agents, re
     assert "Every subtask is accepted" in prompt
 
 
+def test_after_a_failed_gate_a_fix_run_of_accepted_work_sends_it_back(api, services, agents, repo, task):
+    """T-9 (perk-pass): the orchestrator asked three times for a fix run without REJECT_SUBTASK first; each request was
+    refused ("is ACCEPTED") and the task blocked."""
+    review = _to_integration_review(services, agents, repo, task)
+    q(services, "UPDATE executions SET state = 'CANCELLED', ended_at = now() WHERE id = %s", review["id"])
+    q(services, "UPDATE tasks SET state = 'FIX_REQUIRED', step_requested = true WHERE key = %s", task)  # stand-in: the gate failed
+    services.scheduler.run_once()
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "a"})
+    assert actions(services, task)[-1][1] == "REJECTED"  # no guidance: accepted work is not restarted
+    services.scheduler.run_once()
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "a", "prompt": "Fix the ordering of the updates."})
+    [dev] = active(services, task, "DEVELOPER")
+    assert "Fix the ordering of the updates." in agents.specs[str(dev["id"])]["inputs"]["prompt.md"]
+    assert state(api, task) == "RUNNING" and subtasks(services, task)["a"]["state"] == "IN_PROGRESS"
+
+
 def test_a_failed_gate_s_finding_texts_reach_the_orchestrator_and_the_fix(api, services, agents, repo, task):
     plan_and_start(services, agents, task)
     develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})

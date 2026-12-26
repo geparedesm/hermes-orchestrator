@@ -54,3 +54,18 @@ def test_the_gate_compares_a_github_target_with_origin_not_the_local_branch(api,
     evaluation = api.post(f"/v1/tasks/{task}/quality-gate").json()
     results = {r["name"]: r for r in evaluation["requirements"]}
     assert results["no_conflicts"]["status"] == "PASS", results["no_conflicts"]
+
+
+def test_the_change_under_review_leaves_out_what_others_merged_meanwhile(api, services, repo, agents, task):
+    """T-9 (perk-pass): the integration review was given the diff from the task's base, saw the person's merged fixes to
+    protected files as the task's own, and failed the gate asking to restore the old files."""
+    ws = test_git.workspace(api, task)
+    test_git.commit(test_git.clone(repo, ws), "task feature", {"feature.py": "print('feature')\n"})
+    test_git.commit(repo, "the person's fix lands on main", {"camera.py": "x = 1\n"})
+    target = test_git.sh(repo, "rev-parse", "refs/heads/main")
+    test_git.integrate_and_pass(api, services, agents, task)
+    [verification] = q(services, "SELECT plan FROM verifications WHERE purpose = 'INTEGRATION'")
+    assert verification["plan"]["changed_files"] == ["feature.py"]
+    test_git.review(api, services, agents, task)
+    [execution] = q(services, "SELECT id FROM executions WHERE role = 'REVIEWER'")
+    assert f"git diff {target}...HEAD" in str(agents.specs[str(execution["id"])])
