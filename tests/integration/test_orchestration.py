@@ -295,6 +295,51 @@ def test_both_providers_as_developers_need_both_integration_reviews(api, service
     assert reviewers == ["claude", "codex"]
 
 
+
+def test_a_full_worker_pool_makes_the_integration_review_wait(api, services, agents, repo, task, monkeypatch):
+    """T-8 (perk-pass): another task held an agent worker, the second integration review could not start, and the task
+    went back to FIX_REQUIRED (a new orchestrator step and reintegration). A full pool is temporary: it waits."""
+    plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
+    develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0])
+    q(services, "INSERT INTO credential_refs (provider, identity, status) VALUES ('codex', 'default', 'AUTH_REQUIRED') "
+      "ON CONFLICT (provider, identity) DO UPDATE SET status = 'AUTH_REQUIRED'")
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "b", "provider": "claude"})
+    q(services, "UPDATE credential_refs SET status = 'READY' WHERE provider = 'codex'")
+    develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"b.py": "b = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0])
+    monkeypatch.setitem(services.ctx.platform["machine"], "max_agent_workers", 1)
+    finish_verification(services, agents, task)
+    assert state(api, task) == "REVIEW"
+    [first] = active(services, task, "REVIEWER")
+    assert any("worker limit reached" in r["summary"] for r in q(services, "SELECT summary FROM events WHERE type = 'LAUNCH_WAITING'"))
+    review_verdict(services, agents, first)
+    assert state(api, task) == "REVIEW"
+    q(services, "UPDATE tasks SET updated_at = now() - interval '3 minutes' WHERE key = %s", task)  # heal_reviews' grace
+    services.orchestration.heal_reviews()
+    [second] = active(services, task, "REVIEWER")
+    assert {first["provider"], second["provider"]} == {"claude", "codex"}
+    review_verdict(services, agents, second)
+    services.scheduler.run_once()
+    assert state(api, task) == "READY_FOR_MERGE"
+
+
+def test_a_verification_that_finished_while_paused_applies_on_resume(api, services, agents, repo, task):
+    """T-8 (perk-pass): paused for a deploy while its verification ran; the result arrived while PAUSED and was not
+    applied, and the resumed task sat in TESTING with nothing running."""
+    plan_and_start(services, agents, task)
+    develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0])
+    assert state(api, task) == "TESTING"
+    api.post(f"/v1/tasks/{task}/pause")
+    assert finish_verification(services, agents, task)["state"] == "PASSED"
+    assert state(api, task) == "PAUSED"
+    api.post(f"/v1/tasks/{task}/resume")
+    assert state(api, task) == "REVIEW"
+    [review] = active(services, task, "REVIEWER")
+    assert review["subtask_id"] is None
+
+
 # ------------------------------------------------------------------ failures and budgets
 
 

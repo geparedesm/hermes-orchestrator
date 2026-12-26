@@ -36,7 +36,7 @@ from .auth import Principal
 from .budgets import BudgetExhausted
 from .context import Context, UnitOfWork
 from .db import Row, jsonb
-from .errors import ApiError, BadRequest, Conflict, Forbidden, NotFound, UpstreamError, WorkerImageRejected
+from .errors import ApiError, BadRequest, CapacityFull, Conflict, Forbidden, NotFound, UpstreamError, WorkerImageRejected
 from .events import record_event
 from .executions import ACTIVE, ExecutionRequest, Executions
 from .gitops import CONTROL_PLANE, GitChanges
@@ -142,6 +142,7 @@ class Orchestration:
         executions.on_finished.append(self._on_execution_finished)
         reviews.on_recorded.append(self._on_review)
         verifications.on_finished.append(self._on_verification)
+        tasks.on_transition.append(self._on_resumed)
         gate.on_evaluated.append(self._on_gate)
         approvals.register_handler(ApprovalAction.ASSUMPTION, self._on_waiting_approval)
         approvals.register_renewer(ApprovalAction.ASSUMPTION, self._renew_assumption)
@@ -2273,6 +2274,18 @@ class Orchestration:
         for provider in sorted(required_reviewer_set(developers) or {self._route(uow, task, "IMPLEMENT") or "claude"}):
             uow.after_commit.append(lambda key=task["key"], p=provider: self._integration_review_later(key, p))
 
+    def _on_resumed(self, uow: UnitOfWork, task: Row, previous: str) -> None:
+        """A verification that finished while the task was paused found it outside TESTING and was not applied, so a
+        resume into TESTING waited for a result that had already arrived (T-8, perk-pass: 88 minutes, nothing
+        running). Resuming applies the latest one now if it verified the current integrated commit."""
+        if previous not in (S.PAUSED, S.PAUSED_BUDGET) or task["state"] != S.TESTING:
+            return
+        uow.cur.execute("SELECT v.*, g.integration_sha FROM verifications v JOIN git_changes g ON g.task_id = v.task_id "
+                        "WHERE v.task_id = %s AND v.purpose = 'INTEGRATION' ORDER BY v.created_at DESC LIMIT 1", (task["id"],))
+        latest = uow.cur.fetchone()
+        if latest is not None and latest["state"] in ("PASSED", "FAILED") and latest["commit_sha"] == latest["integration_sha"]:
+            self._on_verification(uow, latest, latest["state"])
+
     def _integration_review_pending(self, uow: UnitOfWork, task_id: UUID, provider: str | None = None) -> bool:
         uow.cur.execute("SELECT (EXISTS (SELECT 1 FROM executions WHERE task_id = %s AND role = 'REVIEWER' AND subtask_id IS NULL "
                         "AND state = ANY(%s) AND (%s::text IS NULL OR provider = %s)) OR EXISTS (SELECT 1 FROM pending_launches "
@@ -2289,6 +2302,11 @@ class Orchestration:
                 if task["state"] != S.REVIEW or self._integration_review_pending(uow, task["id"], provider):
                     return
                 self.reviews.request(uow, task_key, provider=provider, principal=ORCHESTRATOR)
+        except CapacityFull as exc:
+            # Temporary: every agent worker is busy (T-8, perk-pass: another task's orchestrator held a slot and the
+            # task went back to FIX_REQUIRED, which re-plans). It waits in REVIEW; heal_reviews asks again later.
+            with self.ctx.unit_of_work() as uow:
+                self._note_waiting(uow, self.tasks.get(uow, task_key), "INTEGRATION_REVIEW", str(exc))
         except BudgetExhausted as exc:
             # The person decides whether to give it more (T-56): the task waits in PAUSED_BUDGET, which notifies them
             # and offers Raise budget; the raise returns it to REVIEW and the review is requested again.

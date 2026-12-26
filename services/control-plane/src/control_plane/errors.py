@@ -41,6 +41,10 @@ class Conflict(ApiError):
     status, code = 409, "conflict"
 
 
+class CapacityFull(Conflict):
+    """Every agent worker slot is taken: temporary, the same request succeeds once a worker finishes."""
+
+
 class ValidationFailed(ApiError):
     status, code = 422, "validation_failed"
 
