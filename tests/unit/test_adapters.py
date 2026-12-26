@@ -204,6 +204,7 @@ def test_codex_auth_failure_and_missing_credential():
 @pytest.mark.parametrize("message,expected", [
     ("You've hit your usage limit. Try again later.", FailureClass.QUOTA),
     ("stream disconnected before completion: error sending request", FailureClass.TRANSIENT),
+    ("Selected model is at capacity. Please try a different model.", FailureClass.TRANSIENT),
     ("something unexpected", FailureClass.UNKNOWN),
 ])
 def test_codex_failure_messages_classify(message, expected):

@@ -365,6 +365,6 @@ def classify_text(text: str) -> FailureClass | None:
                                   "insufficient_quota", "credit balance")):
         return FailureClass.QUOTA
     if any(k in lowered for k in ("overloaded", "server_error", " 500", " 502", " 503", " 504", "timeout", "timed out",
-                                  "stream disconnected", "connection failed", "network", "no response")):
+                                  "stream disconnected", "connection failed", "network", "no response", "at capacity")):
         return FailureClass.TRANSIENT
     return None

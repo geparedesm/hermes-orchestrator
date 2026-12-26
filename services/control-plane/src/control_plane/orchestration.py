@@ -30,7 +30,7 @@ from ho_core.routing import ProviderStats, route
 from ho_core.statemachine import ACTIVE_STATES, TERMINAL_STATES, WAITING_STATES, Trigger
 
 from . import budgets, manifests, recovery, testenv
-from .agents import out_of_credit, paused, routing_quota
+from .agents import at_capacity, out_of_credit, paused, routing_quota
 from .approvals import Approvals
 from .auth import Principal
 from .budgets import BudgetExhausted
@@ -253,10 +253,14 @@ class Orchestration:
         until = out_of_credit(uow, self.ctx.provider_identity).get(agent)
         if until is not None:
             return f"{agent} is out of credit until {until:%Y-%m-%d %H:%M} UTC; the work waits and starts by itself then"
+        until = at_capacity(uow, self.ctx.provider_identity).get(agent)
+        if until is not None:
+            return f"{agent}'s model is at capacity; the work is tried again at {until:%H:%M} UTC"
         return None
 
     def _held_agents(self, uow: UnitOfWork) -> set[str]:
-        return paused(uow, self.ctx.provider_identity) | set(out_of_credit(uow, self.ctx.provider_identity))
+        return (paused(uow, self.ctx.provider_identity) | set(out_of_credit(uow, self.ctx.provider_identity))
+                | set(at_capacity(uow, self.ctx.provider_identity)))
 
     def _route(self, uow: UnitOfWork, task: Row, kind: str, *, suggested: str | None = None,
                exclude: tuple[str, ...] = (), quota_aware: bool = False) -> str | None:
@@ -1823,7 +1827,7 @@ class Orchestration:
             self._set_subtask(uow, subtask, "FIX_REQUIRED", "the developer execution was cancelled")
             return
         if state != "SUCCEEDED":
-            if failure == "TRANSIENT" and int(subtask["attempts"]) <= int(retries.get("transient", 2)):
+            if failure == "TRANSIENT" and self._transient_failures(uow, subtask) <= int(retries.get("transient", 2)):
                 self._event(uow, task, "RETRY_SCHEDULED", f"{subtask['key']}: transient failure, retrying")
                 self._develop(uow, task, subtask, execution["provider"], extra="", epoch=None, kind="DEVELOP", retry=True)
                 return
@@ -1843,6 +1847,15 @@ class Orchestration:
             return
         uow.after_commit.append(lambda key=task["key"], sid=subtask["id"], dev=execution["provider"]:
                                 self._review_subtask_later(key, sid, dev))
+
+    def _transient_failures(self, uow: UnitOfWork, subtask: Row) -> int:
+        """Developer runs of the subtask that failed for a transient reason since its last run that ended otherwise. Not
+        `attempts`: that counts workspaces, and a retry stays in the same one, so it never bounded anything."""
+        uow.cur.execute("SELECT count(*) AS n FROM executions e WHERE e.subtask_id = %(s)s AND e.role = 'DEVELOPER' "
+                        "AND e.failure_class = 'TRANSIENT' AND e.created_at > coalesce((SELECT max(o.created_at) FROM executions o "
+                        "WHERE o.subtask_id = %(s)s AND o.role = 'DEVELOPER' AND o.ended_at IS NOT NULL "
+                        "AND o.failure_class IS DISTINCT FROM 'TRANSIENT'), '-infinity')", {"s": subtask["id"]})
+        return int(uow.cur.fetchone()["n"])  # type: ignore[index]
 
     def _review_subtask_later(self, task_key: str, subtask_id: UUID, developer: str) -> None:
         """Collect the subtask's commits and ask the other provider to review them (section 9)."""
