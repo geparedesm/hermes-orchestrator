@@ -60,6 +60,13 @@ REVIEW_MAX_TURNS = 120
 STEP_TIMEOUT_SECONDS = 1800
 
 
+def _change_base(changes: Row) -> str:
+    """What the integrated change is compared with: the target commit it was integrated onto. Against the task's own
+    base the diff also holds what others merged meanwhile; the reviewer of T-9 (perk-pass) blamed the task for the
+    person's camera fixes and asked to restore the old files."""
+    return changes["integration_target_sha"] or changes["base_sha"]
+
+
 def _artifact_name(path: str) -> str:
     base = path.rsplit("/", 1)[-1]
     return base[37:] if len(base) > 37 and base[36] == "-" else base
@@ -85,7 +92,7 @@ class Verifications:
         if not commit:
             raise Conflict(f"{ref} does not exist")
         if purpose == "INTEGRATION":
-            diff = self.ctx.git.changes(project["relative_path"], changes["base_sha"], commit)
+            diff = self.ctx.git.changes(project["relative_path"], _change_base(changes), commit)
             plan = plan_verification(config, [f["path"] for f in diff["files"]], insertions=diff["insertions"],
                                      deletions=diff["deletions"])
             plan_json = {**plan.as_json(), "step_commands": plan.steps, "changed_files": [f["path"] for f in diff["files"]][:2000]}
@@ -388,7 +395,7 @@ class Reviews:
             raise BadRequest(f"cross-review needs a provider other than the developers ({', '.join(developers)})")
         # With both providers as developers each reviews the whole change; it is recorded as covering the other's work.
         return self.request_review(uow, task, provider=provider, principal=principal, ref=changes["integration_ref"],
-                                   commit=changes["integration_sha"], base=changes["base_sha"],
+                                   commit=changes["integration_sha"], base=_change_base(changes),
                                    developers=[d for d in developers if d != provider],
                                    scope=f"the change of task {task_key} for merge into {changes['target_branch']}")
 
@@ -565,7 +572,7 @@ class QualityGate:
         uow.cur.execute("SELECT 1 FROM events WHERE task_id = %s AND type = 'UI_SCOPE_CONFIRMED' LIMIT 1", (task['id'],))
         if uow.cur.fetchone():
             from .ui_designs import detects_ui
-            diff = self.ctx.git.changes(project['relative_path'], changes['base_sha'], commit)
+            diff = self.ctx.git.changes(project['relative_path'], _change_base(changes), commit)
             paths = [f['path'] for f in diff['files']]
             if detects_ui('', paths):
                 try:

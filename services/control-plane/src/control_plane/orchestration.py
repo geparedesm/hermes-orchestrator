@@ -1554,6 +1554,11 @@ class Orchestration:
         if subtask["state"] == "IN_PROGRESS" and self._idle(uow, subtask):
             self._set_subtask(uow, subtask, "FIX_REQUIRED" if subtask["developer_provider"] else "READY", "its work was lost")
             subtask = self._subtask(uow, task, action.get("subtask"))
+        # After a failed gate, asking for a fix run of accepted work with guidance sends it back, as REJECT_SUBTASK does.
+        # Refused for the missing REJECT_SUBTASK, the orchestrator repeated the request until the task blocked (T-9).
+        if subtask["state"] == "ACCEPTED" and task["state"] == S.FIX_REQUIRED and (action.get("prompt") or "").strip():
+            self._set_subtask(uow, subtask, "FIX_REQUIRED", (action.get("text") or "sent back after a failed Quality Gate")[:300])
+            subtask = self._subtask(uow, task, action.get("subtask"))
         if subtask["state"] not in ("READY", "FIX_REQUIRED"):
             raise Conflict(f"{subtask['key']} is {subtask['state']}")
         self._check_plan_approved(uow, task)
