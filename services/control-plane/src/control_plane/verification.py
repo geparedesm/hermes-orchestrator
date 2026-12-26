@@ -406,6 +406,7 @@ class Reviews:
             f"The change is `git diff {base}...HEAD` in /workspace (commit {commit[:12]}).",
             "", "## What was asked", "", (subtask["description"] if subtask else self._request_text(uow, task)).strip()[:6000],
             *self._answers(uow, task),
+            *([] if subtask else self._revisions(uow, task)),
             *(["", extra.strip()[:4000]] if extra else []), "",
             "Check correctness, security, tests, and whether the change does what was asked. Run the tests if useful.",
             "Report every problem as a finding with a severity: CRITICAL and HIGH block the merge; MEDIUM and LOW are advice.",
@@ -437,6 +438,23 @@ class Reviews:
         lines = [f"- {q['text']} — {((r['answers'] or {}).get(q['id']) or {}).get('label') or ((r['answers'] or {}).get(q['id']) or {}).get('text')}"
                  for r in uow.cur.fetchall() for q in r["questions"]]
         return ["", "## The person's answers to planning questions (part of the requirements)", "", *lines] if lines else []
+
+    def _revisions(self, uow: UnitOfWork, task: Row) -> list[str]:
+        """The person's revisions of the requirements (`ho task revise`), oldest first: part of what was asked. Without
+        them a revision that lifts a restriction of the original request never reached the integration review, and the
+        Quality Gate failed on the old restriction (T-8, perk-pass)."""
+        uow.cur.execute("SELECT r.version, a.path FROM requirement_versions r JOIN artifacts a ON a.id = r.artifact_id "
+                        "WHERE r.task_id = %s AND r.source = 'USER' ORDER BY r.version", (task["id"],))
+        lines: list[str] = []
+        for row in uow.cur.fetchall():
+            try:
+                text = self.ctx.artifacts.read(row["path"]).decode("utf-8", "replace").strip()
+            except OSError:
+                continue
+            lines += ["", f"### Revision {row['version']}", "", text[:4000]]
+        if not lines:
+            return []
+        return ["", "## The person's revisions (they replace the request above where they differ)", *lines]
 
     def _request_text(self, uow: UnitOfWork, task: Row) -> str:
         uow.cur.execute("SELECT path FROM artifacts WHERE id = %s", (task["original_request_artifact_id"],))

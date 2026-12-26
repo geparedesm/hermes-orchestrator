@@ -820,6 +820,28 @@ def _to_integration_review(services, agents, repo, task) -> dict:
     return integration_review
 
 
+def test_the_integration_review_sees_the_persons_revisions(api, services, agents, repo, task):
+    """T-8 (perk-pass): the person's revision lifted the request's "plan only" restriction, but the integration review
+    was shown only the original request, so the Quality Gate kept failing on the lifted restriction."""
+    plan_and_start(services, agents, task)
+    with services.ctx.unit_of_work() as uow:  # stand-in: a revision the orchestrator already analysed (keep the plan)
+        services.orchestration._set_requirements(uow, services.tasks.get(uow, task, lock=True),
+                                                 "Implementation is now authorized.", source="USER", reason="revised by test")
+        services.orchestration._set_requirements(uow, services.tasks.get(uow, task, lock=True),
+                                                 "The orchestrator's own wording.", source="ORCHESTRATOR", reason="orchestrator")
+    [dev] = active(services, task, "DEVELOPER")
+    develop(services, agents, repo, dev, {"a.py": "print('hello')\n"})
+    [subtask_review] = active(services, task, "REVIEWER")
+    review_verdict(services, agents, subtask_review)
+    finish_verification(services, agents, task)
+    [review] = active(services, task, "REVIEWER")
+    prompt = agents.specs[str(review["id"])]["inputs"]["prompt.md"]
+    assert "## The person's revisions" in prompt and "Implementation is now authorized." in prompt
+    assert prompt.index("## What was asked") < prompt.index("Implementation is now authorized.")
+    assert "The orchestrator's own wording." not in prompt
+    assert "Implementation is now authorized." not in agents.specs[str(subtask_review["id"])]["inputs"]["prompt.md"]
+
+
 def test_a_failed_integration_review_is_retried_then_blocks_with_the_reason(api, services, agents, repo, task):
     """T-53: the integration reviewer failed (structured output) and the task waited in REVIEW for hours."""
     review = _to_integration_review(services, agents, repo, task)
