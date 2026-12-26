@@ -35,7 +35,7 @@ from .agentmgr import AgentManagerError
 from .auth import Principal
 from .context import Context, UnitOfWork
 from .db import Row, jsonb
-from .errors import BadRequest, Conflict, Forbidden, NotFound, UpstreamError, WorkerImageRejected
+from .errors import BadRequest, CapacityFull, Conflict, Forbidden, NotFound, UpstreamError, WorkerImageRejected
 from .events import record_event
 from .tasks import Tasks
 
@@ -429,7 +429,7 @@ class Executions:
             (replacing,),
         )
         if uow.cur.fetchone()["n"] >= cap:  # type: ignore[index]
-            raise Conflict(f"agent worker limit reached ({cap}); try again when a worker finishes")
+            raise CapacityFull(f"agent worker limit reached ({cap}); try again when a worker finishes")
 
     def _lease_epoch(self, uow: UnitOfWork, task: Row, expected: int | None) -> int:
         """The task's current lease epoch (1 without a lease). Work decided under an older epoch is
