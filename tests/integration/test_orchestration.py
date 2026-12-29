@@ -301,6 +301,18 @@ def test_a_feature_alternate_developer_continues_on_the_reviewed_work(api, servi
     assert rev["provider"] == "codex"
 
 
+def test_a_feature_request_under_a_new_key_starts_the_single_assignment(api, services, agents, task):
+    """T-11 (plan v16): the plan kept the assignment's key but the request in the same step named the new one."""
+    step(services, agents, task, {"type": "SET_REQUIREMENTS", "text": "Greeting endpoint returns hello."},
+         {"type": "SET_PLAN", "subtasks": [plan_item("a")]})
+    # Harness stands in for a FEATURE task; the request below runs through the normal service.
+    with services.ctx.db.transaction() as cur:
+        cur.execute("UPDATE tasks SET delivery_mode = 'FEATURE' WHERE key = %s", (task,))
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "role": "DEVELOPER", "subtask": "greeting-v2", "provider": "codex"})
+    [dev] = active(services, task, "DEVELOPER")
+    assert dev["subtask_id"] == subtasks(services, task)["a"]["id"]
+
+
 def test_both_providers_as_developers_need_both_integration_reviews(api, services, agents, repo, task):
     plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
     [dev_a] = active(services, task, "DEVELOPER")
