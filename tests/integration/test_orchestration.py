@@ -1193,6 +1193,21 @@ def test_after_a_failed_gate_a_fix_run_of_accepted_work_sends_it_back(api, servi
     assert state(api, task) == "RUNNING" and subtasks(services, task)["a"]["state"] == "IN_PROGRESS"
 
 
+def test_after_a_failed_gate_a_feature_fix_under_an_invented_key_sends_the_assignment_back(api, services, agents, repo, task):
+    """T-11: the request named an invented key; resolved to the assignment, it was re-read by that key as None and the
+    orchestrator's result failed to sync in a loop for an hour."""
+    review = _to_integration_review(services, agents, repo, task)
+    q(services, "UPDATE executions SET state = 'CANCELLED', ended_at = now() WHERE id = %s", review["id"])
+    # Stand-ins: a FEATURE task whose gate failed.
+    q(services, "UPDATE tasks SET state = 'FIX_REQUIRED', step_requested = true, delivery_mode = 'FEATURE' WHERE key = %s", task)
+    services.scheduler.run_once()
+    step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "implement-feature",
+                                  "prompt": "Fix the ordering of the updates."})
+    [dev] = active(services, task, "DEVELOPER")
+    assert dev["subtask_id"] == subtasks(services, task)["a"]["id"]
+    assert state(api, task) == "RUNNING" and subtasks(services, task)["a"]["state"] == "IN_PROGRESS"
+
+
 def test_a_failed_gate_s_finding_texts_reach_the_orchestrator_and_the_fix(api, services, agents, repo, task):
     plan_and_start(services, agents, task)
     develop(services, agents, repo, active(services, task, "DEVELOPER")[0], {"a.py": "a = 1\n"})
