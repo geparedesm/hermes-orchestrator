@@ -226,6 +226,18 @@ def test_invalid_actions_are_rejected_and_fed_back(api, services, agents, task):
     assert "dependency cycle" in agents.specs[str(execution["id"])]["inputs"]["prompt.md"]
 
 
+def test_a_long_subtask_key_is_shortened_instead_of_refused(api, services, agents, task):
+    """T-11: the orchestrator kept proposing keys over 20 characters until the task was blocked."""
+    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [
+        plan_item("impl-wallet-notifications"), plan_item("check", depends_on=["impl-wallet-notifications"])]})
+    keys = subtasks(services, task)
+    assert set(keys) == {"impl-wallet-notifica", "check"}
+    assert actions(services, task)[-1][1] == "ACCEPTED"
+    [dep] = q(services, "SELECT x.local_key FROM subtask_dependencies d JOIN subtasks x ON x.id = d.depends_on_subtask_id "
+              "WHERE d.subtask_id = %s", keys["check"]["id"])
+    assert dep["local_key"] in keys
+
+
 def test_dependencies_gate_readiness(api, services, agents, task):
     step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item("a"), plan_item("b", depends_on=["a"])]},
          {"type": "REQUEST_EXECUTION", "subtask": "b", "provider": "codex"})
@@ -1256,10 +1268,10 @@ def test_a_gate_failed_by_a_blocked_review_shows_its_findings(api, services, age
 
 
 def test_an_invalid_plan_key_is_named_in_the_rejection(api, services, agents, task):
-    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item("portfolio-final-tests"), plan_item("a"), plan_item("a")]})
+    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item(""), plan_item("a"), plan_item("a")]})
     [(kind, outcome, reason)] = actions(services, task)
     assert (kind, outcome) == ("SET_PLAN", "REJECTED")
-    assert "invalid: 'portfolio-final-tests'" in reason and "repeated: a" in reason and "1 to 20 characters" in reason
+    assert "invalid: ''" in reason and "repeated: a" in reason and "1 to 20 characters" in reason
 
 
 def test_a_new_subtask_may_depend_on_an_accepted_one_the_plan_leaves_out(api, services, agents, repo, task):

@@ -1042,6 +1042,28 @@ class Orchestration:
             self._move(uow, task, S.APPROVAL_REQUIRED, reason="a high-impact assumption needs a human decision")
         return None
 
+    @staticmethod
+    def _shorten_keys(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A key that is too long or has other characters is shortened, not refused: T-11's orchestrator proposed
+        `wallet-notifications-v1`, `impl-wallet-notifications` and others again and again until the task blocked."""
+        valid = re.compile(r"^[A-Za-z0-9_-]{1,20}$")
+        taken = {str(i.get("key") or "").strip() for i in items}
+        renamed: dict[str, str] = {}
+        for item in items:
+            key = str(item.get("key") or "").strip()
+            if not key or valid.match(key) or key in renamed:
+                continue
+            base = re.sub(r"[^A-Za-z0-9_-]+", "-", key).strip("-_")[:20].rstrip("-_") or "subtask"
+            new, n = base, 2
+            while new in taken:
+                new, n = f"{base[:20 - len(str(n)) - 1]}-{n}", n + 1
+            taken.add(new)
+            renamed[key] = new
+        if not renamed:
+            return items
+        return [{**i, "key": renamed.get(str(i.get("key") or "").strip(), i.get("key")),
+                 "depends_on": [renamed.get(str(d).strip(), d) for d in (i.get("depends_on") or [])]} for i in items]
+
     def _keep_feature_key(self, uow: UnitOfWork, task: Row, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         """A FEATURE task has one implementation assignment, revised under its existing local key. A revision under a
         new key (T-11's orchestrator renamed `T11-notifications` to an invalid `wallet-notifications-v1` three times
@@ -1067,6 +1089,7 @@ class Orchestration:
                                 [p for i in items for p in (i.get('files') or [])])
         if task.get("delivery_mode") == "FEATURE":
             items = self._keep_feature_key(uow, task, items)
+        items = self._shorten_keys(items)
         keys = [str(i.get("key") or "").strip() for i in items]
         # Say which key and why: a bare "invalid keys" made T-6's orchestrator retry blindly until it was blocked.
         invalid = [k for k in keys if not re.match(r"^[A-Za-z0-9_-]{1,20}$", k)]
