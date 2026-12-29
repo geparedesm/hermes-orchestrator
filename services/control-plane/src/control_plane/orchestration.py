@@ -2200,6 +2200,15 @@ class Orchestration:
         on_limit = (config.get("review") or {}).get("on_limit", "ALTERNATE_DEVELOPER")
         alternate = OTHER[developer]
         if on_limit == "ALTERNATE_DEVELOPER" and int(subtask["attempts"]) < 2 and alternate in self._available(uow):
+            if task.get("delivery_mode") == "FEATURE":
+                # One assignment holds the whole feature: rebuilding it from the base for the findings of one review lost
+                # T-11's reviewed work (6,000 lines, one finding left). The alternate fixes the reviewed work instead.
+                self._event(uow, task, "ALTERNATE_DEVELOPER",
+                            f"{subtask['key']}: review limit reached; {alternate} continues on the reviewed work")
+                uow.cur.execute("UPDATE subtasks SET review_cycles = 0, attempts = attempts + 1 WHERE id = %s", (subtask["id"],))
+                self._develop(uow, task, {**subtask, "review_cycles": 0, "attempts": int(subtask["attempts"]) + 1},
+                              alternate, extra=feedback, epoch=None, kind="FIX", retry=True)
+                return
             self._event(uow, task, "ALTERNATE_DEVELOPER", f"{subtask['key']}: review limit reached; {alternate} starts a fresh attempt")
             uow.cur.execute("UPDATE subtasks SET review_cycles = 0 WHERE id = %s", (subtask["id"],))
             self._develop(uow, task, {**subtask, "review_cycles": 0}, alternate, extra=feedback, epoch=None, kind="DEVELOP", fresh=True, retry=True)
