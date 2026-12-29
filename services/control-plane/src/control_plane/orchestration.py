@@ -1564,8 +1564,11 @@ class Orchestration:
             # The plan keeps the single assignment's key when it is revised under a new one (_keep_feature_key); the
             # request in the same step still names the new key (T-11, plan v16), and a gate fix of the accepted
             # assignment was requested under invented keys (T-11), so an unknown key means that one assignment.
+            # A later assignment starts from the accepted work of the earlier ones (T-11-6 from T-11-5), so the
+            # latest one holds the whole feature.
             live = [s for s in self._subtasks(uow, task) if s["kind"] == "IMPLEMENT" and s["state"] != "CANCELLED"]
-            subtask = self._subtask(uow, task, live[0]["key"]) if len(live) == 1 else None
+            latest = max(live, key=lambda s: (s["created_at"], len(s["key"]), s["key"]), default=None)
+            subtask = self._subtask(uow, task, latest["key"]) if latest else None
         if subtask is None:
             raise Conflict(f"unknown subtask {action.get('subtask')!r}")
         # Writing tests is development work: a TESTER request for a TEST_AUTHORING subtask runs as DEVELOPER.
