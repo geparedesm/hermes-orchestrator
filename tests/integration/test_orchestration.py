@@ -275,6 +275,32 @@ def test_changes_requested_go_back_to_the_developer_then_an_alternate(api, servi
     assert rev["provider"] == "codex"  # reviewed by the provider that did not write this attempt
 
 
+def test_a_feature_alternate_developer_continues_on_the_reviewed_work(api, services, agents, repo, task):
+    """T-11: after the review limit, the alternate developer rebuilt the whole feature from the base and lost the
+    reviewed work; in FEATURE mode it fixes that work in the same workspace."""
+    plan_and_start(services, agents, task)
+    # Harness stands in for a FEATURE task; the review cycle below runs through the normal service.
+    with services.ctx.db.transaction() as cur:
+        cur.execute("UPDATE tasks SET delivery_mode = 'FEATURE' WHERE key = %s", (task,))
+    [dev] = active(services, task, "DEVELOPER")
+    develop(services, agents, repo, dev, {"a.py": "x = 1\n"})
+    for cycle in (1, 2):
+        [rev] = active(services, task, "REVIEWER")
+        review_verdict(services, agents, rev, CHANGES)
+        [fix] = active(services, task, "DEVELOPER")
+        develop(services, agents, repo, fix, {"a.py": f"x = {cycle + 1}\n"})
+    [rev] = active(services, task, "REVIEWER")
+    review_verdict(services, agents, rev, CHANGES)  # the limit (2 cycles) is reached
+    [alternate] = active(services, task, "DEVELOPER")
+    assert alternate["provider"] == "claude" and alternate["workspace"] == dev["workspace"]
+    assert "No test covers the greeting" in agents.specs[str(alternate["id"])]["inputs"]["prompt.md"]
+    [sub] = subtasks(services, task).values()
+    assert sub["attempts"] == 2 and sub["review_cycles"] == 0 and sub["developer_provider"] == "claude"
+    develop(services, agents, repo, alternate, {"a.py": "x = 9\n"})
+    [rev] = active(services, task, "REVIEWER")
+    assert rev["provider"] == "codex"
+
+
 def test_both_providers_as_developers_need_both_integration_reviews(api, services, agents, repo, task):
     plan_and_start(services, agents, task, plan_item("a"), plan_item("b"))
     [dev_a] = active(services, task, "DEVELOPER")

@@ -1042,6 +1042,21 @@ class Orchestration:
             self._move(uow, task, S.APPROVAL_REQUIRED, reason="a high-impact assumption needs a human decision")
         return None
 
+    def _keep_feature_key(self, uow: UnitOfWork, task: Row, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """A FEATURE task has one implementation assignment, revised under its existing local key. A revision under a
+        new key (T-11's orchestrator renamed `T11-notifications` to an invalid `wallet-notifications-v1` three times
+        and was blocked) is the same assignment: it keeps the existing key, and references to it follow."""
+        unfinished = [s for s in self._subtasks(uow, task)
+                      if s["kind"] == "IMPLEMENT" and s["state"] not in ("ACCEPTED", "INTEGRATED", "CANCELLED")]
+        implement = [i for i in items if i.get("kind", "IMPLEMENT") == "IMPLEMENT"]
+        if len(unfinished) != 1 or len(implement) != 1:
+            return items
+        old, new = unfinished[0]["local_key"], str(implement[0].get("key") or "").strip()
+        if new == old or any(str(i.get("key") or "").strip() == old for i in items):
+            return items
+        return [{**i, **({"key": old} if i is implement[0] else {}),
+                 "depends_on": [old if d == new else d for d in (i.get("depends_on") or [])]} for i in items]
+
     def _set_plan(self, uow: UnitOfWork, task: Row, items: list[dict[str, Any]], *, document: str | None = None) -> str:
         if task.get("delivery_mode") == "FEATURE":
             from .delivery import validate_feature_plan
@@ -1050,6 +1065,8 @@ class Orchestration:
             raise ValueError("a plan needs at least one subtask")
         self.ui_designs.required(uow, task, "\n".join(str(i.get('title', '')) + ' ' + str(i.get('description', '')) for i in items),
                                 [p for i in items for p in (i.get('files') or [])])
+        if task.get("delivery_mode") == "FEATURE":
+            items = self._keep_feature_key(uow, task, items)
         keys = [str(i.get("key") or "").strip() for i in items]
         # Say which key and why: a bare "invalid keys" made T-6's orchestrator retry blindly until it was blocked.
         invalid = [k for k in keys if not re.match(r"^[A-Za-z0-9_-]{1,20}$", k)]
@@ -2183,6 +2200,15 @@ class Orchestration:
         on_limit = (config.get("review") or {}).get("on_limit", "ALTERNATE_DEVELOPER")
         alternate = OTHER[developer]
         if on_limit == "ALTERNATE_DEVELOPER" and int(subtask["attempts"]) < 2 and alternate in self._available(uow):
+            if task.get("delivery_mode") == "FEATURE":
+                # One assignment holds the whole feature: rebuilding it from the base for the findings of one review lost
+                # T-11's reviewed work (6,000 lines, one finding left). The alternate fixes the reviewed work instead.
+                self._event(uow, task, "ALTERNATE_DEVELOPER",
+                            f"{subtask['key']}: review limit reached; {alternate} continues on the reviewed work")
+                uow.cur.execute("UPDATE subtasks SET review_cycles = 0, attempts = attempts + 1 WHERE id = %s", (subtask["id"],))
+                self._develop(uow, task, {**subtask, "review_cycles": 0, "attempts": int(subtask["attempts"]) + 1},
+                              alternate, extra=feedback, epoch=None, kind="FIX", retry=True)
+                return
             self._event(uow, task, "ALTERNATE_DEVELOPER", f"{subtask['key']}: review limit reached; {alternate} starts a fresh attempt")
             uow.cur.execute("UPDATE subtasks SET review_cycles = 0 WHERE id = %s", (subtask["id"],))
             self._develop(uow, task, {**subtask, "review_cycles": 0}, alternate, extra=feedback, epoch=None, kind="DEVELOP", fresh=True, retry=True)

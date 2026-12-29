@@ -138,6 +138,38 @@ def test_complete_feature_plan_is_persisted_and_bound_to_approval(api, services,
         assert row['current_plan_version'] == 2 and row['plan_approval_state'] == 'PENDING'
 
 
+def test_a_feature_revision_under_a_new_key_keeps_the_existing_assignment(api, services, task):
+    """T-11: the orchestrator resent its single assignment as `wallet-notifications-v1` (invalid, 23 characters)
+    instead of the existing `T11-notifications`, was refused three times and blocked the task."""
+    from control_plane.orchestration import Orchestration
+    orchestrator = Orchestration(services.ctx, services.tasks, services.approvals, services.executions,
+                                 services.git, services.verifications, services.reviews, services.gate)
+    # Harness stands in for dispatch entering planning; all later transitions use the normal service.
+    with services.ctx.db.transaction() as cur:
+        cur.execute("UPDATE tasks SET delivery_mode = 'FEATURE', state = 'PLANNING' WHERE key = %s", (task,))
+    document = '\n\n'.join('## ' + section + '\nConcrete plan for the complete feature.' for section in PLAN_SECTIONS)
+    item = {'key': 'T11-notifications', 'title': 'Complete feature', 'kind': 'IMPLEMENT',
+            'description': 'Deliver and test the full request', 'files': ['feature.py'], 'depends_on': [], 'risk': 'LOW'}
+    with services.ctx.unit_of_work() as uow:
+        row = services.tasks.get(uow, task)
+        orchestrator._set_requirements(uow, row, 'The whole requested behavior', source='ORCHESTRATOR', reason='Planning')
+        orchestrator._set_plan(uow, services.tasks.get(uow, task), [item], document=document)
+    research = {'key': 'check', 'title': 'Check the API', 'kind': 'RESEARCH', 'description': 'Read the docs',
+                'files': [], 'depends_on': ['wallet-notifications-v1'], 'risk': 'LOW'}
+    revised = {**item, 'key': 'wallet-notifications-v1', 'description': 'Deliver the full request, revised'}
+    with services.ctx.unit_of_work() as uow:
+        orchestrator._set_plan(uow, services.tasks.get(uow, task), [revised, research], document=document + '\nRevised.')
+    with services.ctx.unit_of_work() as uow:
+        row = services.tasks.get(uow, task)
+        subtasks = {s['local_key']: s for s in orchestrator._subtasks(uow, row)}
+        assert row['current_plan_version'] == 2
+        assert set(subtasks) == {'T11-notifications', 'check'}
+        assert subtasks['T11-notifications']['description'].startswith('Deliver the full request, revised')
+        uow.cur.execute("SELECT x.local_key FROM subtask_dependencies d JOIN subtasks x ON x.id = d.depends_on_subtask_id "
+                        "WHERE d.subtask_id = %s", (subtasks['check']['id'],))
+        assert [r['local_key'] for r in uow.cur.fetchall()] == ['T11-notifications']
+
+
 @pytest.mark.parametrize("task_override,project_override,expected", [(True, True, "task-model"),
                           (False, True, "project-model"), (False, False, "role-model")])
 def test_dispatched_model_uses_task_then_project_then_role_default(api, services, agents, task,
