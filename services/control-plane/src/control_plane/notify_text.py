@@ -14,7 +14,7 @@ from typing import Any
 EMOJI = {
     "QUESTIONS_ASKED": "❓",
     "APPROVAL_REQUIRED": "🟡", "READY_FOR_MERGE": "🚀", "TASK_COMPLETED": "✅", "BLOCKED": "⛔", "TEST_FAILED": "❌",
-    "TASK_FAILED": "❌", "AUTH_REQUIRED": "🔑", "PAUSED_BUDGET": "💰", "WAITING_FOR_CREDIT": "⏳", "RECOVERY_FAILED": "⚠️", "PLATFORM_DEGRADED": "⚠️",
+    "TASK_FAILED": "❌", "AUTH_REQUIRED": "🔑", "PAUSED_BUDGET": "💰", "WAITING_FOR_CREDIT": "⏳", "RECOVERY_FAILED": "⚠️", "PLATFORM_DEGRADED": "⚠️", "TASK_STALLED": "🐢",
     "NOTIFICATION_TEST": "🧪", "DIGEST": "📋",
 }
 

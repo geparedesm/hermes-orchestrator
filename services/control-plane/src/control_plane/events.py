@@ -33,6 +33,7 @@ ATTENTION_EVENTS = frozenset(
         "PLATFORM_DEGRADED",
         "NOTIFICATION_TEST",
         "PREVIEW_READY",
+        "TASK_STALLED",
     }
 )
 # Aggregated into a periodic digest. Everything else (grants, workers, routing, steps) is audit only.

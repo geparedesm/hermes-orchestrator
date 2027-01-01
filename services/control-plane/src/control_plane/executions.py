@@ -43,6 +43,7 @@ log = logging.getLogger(__name__)
 
 ACTIVE = ("REQUESTED", "STARTING", "RUNNING", "STOPPING")
 TERMINAL = ("SUCCEEDED", "FAILED", "CANCELLED", "LOST")
+SYNC_FAILURE_LIMIT = 5  # scheduler passes a finished execution's result may fail to apply before it is failed
 AGENT_ROLES = {Role.ORCHESTRATOR, Role.DEVELOPER, Role.REVIEWER}
 MAX_DISPATCH_ATTEMPTS = 5
 CAPACITY_WAIT = timedelta(minutes=30)  # an execution waits this long for Docker memory before it fails as CAPACITY
@@ -95,6 +96,7 @@ class Executions:
         self.on_agent_result: list[Any] = []
         # Called with (uow, execution row, final state, failure class) when any execution ends.
         self.on_finished: list[Any] = []
+        self._sync_failures: dict[str, int] = {}  # execution id -> consecutive failed syncs (this process)
         tasks.on_cancel.append(self.stop_task_executions)
 
     @property
@@ -740,6 +742,7 @@ class Executions:
                 status = self.agents.status(str(row["id"]))
                 if status["state"] in ("absent", "exited"):
                     self._finalize(row["id"], status)
+                    self._sync_failures.pop(str(row["id"]), None)
                     stats["finished"] += 1
                 elif row["state"] == "STOPPING":
                     self._send_stop(str(row["id"]))
@@ -751,10 +754,43 @@ class Executions:
                     stats["timed_out"] += 1
             except AgentManagerError as exc:
                 log.warning("sync of execution %s deferred: %s", row["id"], exc)
-            except Exception:  # noqa: BLE001 - one execution's failure must not stop the others or the scheduler pass
+            except Exception as exc:  # noqa: BLE001 - one execution's failure must not stop the others or the scheduler pass
                 log.exception("sync of execution %s failed; retried on the next pass", row["id"])
+                self._sync_failed(row["id"], exc)
         stats["released"] = self._release_task_environments()
         return stats
+
+    def _sync_failed(self, execution_id: UUID, exc: Exception) -> None:
+        """Give up on an execution whose finished result cannot be applied after SYNC_FAILURE_LIMIT passes: T-11 sat
+        "RUNNING" for over an hour while a TypeError was retried every few seconds and nobody was told. It fails like a
+        lost execution (its task reacts as to any failed run) and the person is notified."""
+        key = str(execution_id)
+        self._sync_failures[key] = self._sync_failures.get(key, 0) + 1
+        if self._sync_failures[key] < SYNC_FAILURE_LIMIT:
+            return
+        self._sync_failures.pop(key, None)
+        reason = f"its result could not be applied ({type(exc).__name__}: {str(exc)[:120]}); the platform gave up after {SYNC_FAILURE_LIMIT} tries"
+        try:
+            with self.ctx.unit_of_work() as uow:
+                row = self.get(uow, execution_id, lock=True)
+                if row["state"] in TERMINAL:
+                    return
+                record_event(uow.cur, "TASK_STALLED", actor="control-plane", project_id=row["project_id"], task_id=row["task_id"],
+                             summary=f"{row['role']} execution {key[:8]}: {reason}", data={"execution_id": key}, pending=uow.events)
+                self._finish(uow, row, "FAILED", failure_class="UNKNOWN", reason=reason[:300])
+        except Exception:  # noqa: BLE001 - the hooks that failed may fail again: fail the row without them
+            log.exception("failing execution %s after repeated sync errors failed; failing it without its hooks", key)
+            with self.ctx.unit_of_work() as uow:
+                row = self.get(uow, execution_id, lock=True)
+                if row["state"] in TERMINAL:
+                    return
+                record_event(uow.cur, "TASK_STALLED", actor="control-plane", project_id=row["project_id"], task_id=row["task_id"],
+                             summary=f"{row['role']} execution {key[:8]}: {reason}; its task needs a look", data={"execution_id": key},
+                             pending=uow.events)
+                uow.cur.execute("UPDATE executions SET state = 'FAILED', failure_class = 'UNKNOWN', failure_reason = %s, "
+                                "ended_at = now(), updated_at = now(), version = version + 1 WHERE id = %s", (reason[:300], row["id"]))
+                uow.cur.execute("UPDATE capability_grants SET revoked_at = now(), revoked_reason = 'execution failed' "
+                                "WHERE execution_id = %s AND revoked_at IS NULL", (row["id"],))
 
     def _release_task_environments(self) -> int:
         """Remove service networks and session volumes of tasks that ended (their workers are gone)."""
@@ -847,11 +883,32 @@ class Executions:
         except ValueError:
             return False
 
+    def _session_usage(self, uow: UnitOfWork, execution_id: UUID) -> dict[str, Any] | None:
+        """The usage recorded by the nearest run of a resumed session's chain that has one."""
+        current: UUID | None = execution_id
+        for _ in range(50):
+            if current is None:
+                return None
+            uow.cur.execute("SELECT e.resume_of, u.units FROM executions e LEFT JOIN usage_records u ON u.execution_id = e.id "
+                            "WHERE e.id = %s", (current,))
+            found = uow.cur.fetchone()
+            if found is None:
+                return None
+            if found["units"]:
+                return dict(found["units"])
+            current = found["resume_of"]
+        return None
+
     def _record_agent_result(self, uow: UnitOfWork, row: Row, result: ExecutionResult, units: dict[str, Any]) -> None:
         clean = json.loads(redact(json.dumps(result.as_json()))[0])
         uow.cur.execute("UPDATE executions SET provider_session_id = %s, result = %s WHERE id = %s",
                         (result.session_id, jsonb(clean), row["id"]))
         wall = int((datetime.now(timezone.utc) - row["started_at"]).total_seconds()) if row["started_at"] else None
+        if row["provider"] == "codex" and row.get("resume_of"):
+            previous = self._session_usage(uow, row["resume_of"])
+            if previous is not None:
+                from ho_core.adapters.codex import CodexAdapter
+                units = CodexAdapter.resumed_usage(units, previous)
         uow.cur.execute(
             "INSERT INTO usage_records (id, execution_id, task_id, project_id, provider, units, wall_seconds) "
             "VALUES (%s, %s, %s, %s, %s, %s, %s) ON CONFLICT (execution_id) DO NOTHING",

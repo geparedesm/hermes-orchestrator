@@ -399,6 +399,25 @@ class Reviews:
                                    developers=[d for d in developers if d != provider],
                                    scope=f"the change of task {task_key} for merge into {changes['target_branch']}")
 
+    def _previous_round(self, uow: UnitOfWork, task: Row, provider: str, commit: str) -> list[str]:
+        """This reviewer's last integration review of the task, when it asked for changes: what it found, and the commit
+        it saw, so the next round checks those fixes and the new change instead of starting over."""
+        uow.cur.execute("SELECT id, commit_sha FROM reviews WHERE task_id = %s AND reviewer_provider = %s AND subtask_id IS NULL "
+                        "AND outcome <> 'APPROVED' AND commit_sha <> %s ORDER BY created_at DESC LIMIT 1",
+                        (task["id"], provider, commit))
+        last = uow.cur.fetchone()
+        if last is None:
+            return []
+        uow.cur.execute("SELECT severity, path, line, description FROM review_findings WHERE review_id = %s "
+                        "AND severity IN ('CRITICAL', 'HIGH', 'MEDIUM') ORDER BY severity, path, line", (last["id"],))
+        findings = uow.cur.fetchall()
+        return ["", "## Your previous round", "",
+                f"You reviewed commit {last['commit_sha'][:12]} and asked for changes. `git diff {last['commit_sha'][:12]}...HEAD` "
+                "is what changed since (if that commit is not in this clone, review the whole change). Check that these findings are fixed, review what changed since, and report a problem "
+                "in code you already reviewed only if it is blocking:",
+                *[f"- [{f['severity']}] {f['path'] or ''}{':' + str(f['line']) if f['line'] else ''} {f['description'][:400]}"
+                  for f in findings[:15]]]
+
     def request_review(self, uow: UnitOfWork, task: Row, *, provider: str, principal: Principal, ref: str, commit: str,
                        base: str, developers: list[str], scope: str, subtask: Row | None = None,
                        extra: str = "", lease_epoch: int | None = None) -> Row:
@@ -414,9 +433,17 @@ class Reviews:
             "", "## What was asked", "", (subtask["description"] if subtask else self._request_text(uow, task)).strip()[:6000],
             *self._answers(uow, task),
             *([] if subtask else self._revisions(uow, task)),
-            *(["", extra.strip()[:4000]] if extra else []), "",
+            *(["", extra.strip()[:4000]] if extra else []),
+            *([] if subtask else self._previous_round(uow, task, provider, commit)), "",
             "Check correctness, security, tests, and whether the change does what was asked. Run the tests if useful.",
             "Report every problem as a finding with a severity: CRITICAL and HIGH block the merge; MEDIUM and LOW are advice.",
+            "HIGH or CRITICAL only when the change breaks something that was asked, security or access rules, data "
+            "integrity, or a documented limit; a case nobody asked for, style, naming, refactors or more tests are MEDIUM "
+            "or LOW.",
+            "Report every blocking problem in this one review: each one found in a later round costs a whole fix cycle "
+            "(T-11 took four rounds, one new HIGH each). Before answering, go through the whole change once for each "
+            "kind of problem (access rules, concurrency and locking, limits and counters, error and retry paths, "
+            "data migrations).",
             "Report requirements the change does not meet in unmet_requirements.",
             "Judge only what you can check here: the code, the tests, and commands you can run. How the UI looks when "
             "rendered, a pixel comparison with design images, and clicking through it in a browser cannot be checked in "

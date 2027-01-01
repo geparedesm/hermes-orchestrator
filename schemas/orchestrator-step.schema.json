@@ -80,7 +80,8 @@
               "properties": {
                 "key": {
                   "type": "string",
-                  "description": "Short local id unique in the plan: 1 to 20 letters, digits, _ or -, for example s1 or api_fix."
+                  "description": "Short local id unique in the plan: 1 to 20 letters, digits, _ or -, for example s1 or api_fix.",
+                  "pattern": "^[A-Za-z0-9_-]{1,20}$"
                 },
                 "title": {
                   "type": "string"
