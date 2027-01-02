@@ -202,6 +202,18 @@ class CodexAdapter:
             return FailureClass.TASK  # finished, but without a valid structured result
         return classify_text(bundle.logs) or FailureClass.UNKNOWN
 
+    @staticmethod
+    def resumed_usage(units: dict[str, Any], previous: dict[str, Any]) -> dict[str, Any]:
+        """A resumed session (`codex exec resume`) reports the whole thread's token totals in `turn.completed`, not this
+        run's: T-9's "116 M token" fix run used about 5 M. Keep this run's share and the session's running total, which
+        the next resumed run subtracts (a record made before this fix holds the total in its plain keys)."""
+        before = previous.get("session_total") or previous
+        total = {k: units[k] for k in _USAGE_KEYS if isinstance(units.get(k), int)}
+        if not total:
+            return units
+        own = {k: max(0, v - int(before.get(k) or 0)) for k, v in total.items()}
+        return {**units, **own, "session_total": total}
+
     def collect_usage(self, bundle: OutputBundle) -> UsageRecord:
         totals: dict[str, int] = {}
         turns = 0

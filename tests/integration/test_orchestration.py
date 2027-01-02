@@ -541,10 +541,11 @@ def test_plan_expansion_needs_an_approval_bound_to_that_plan(api, services, agen
 
 
 def test_results_arriving_while_paused_are_not_applied(api, services, agents, task):
-    api.post(f"/v1/tasks/{task}/pause")
-    step(services, agents, task, {"type": "SET_PLAN", "subtasks": [plan_item("a")]})
-    assert actions(services, task) == [("SET_PLAN", "REJECTED", "task is PAUSED")]
-    assert subtasks(services, task) == {} and len(executions(services, task, "ORCHESTRATOR")) == 1
+    [running] = active(services, task, "ORCHESTRATOR")
+    api.post(f"/v1/tasks/{task}/pause")  # the pause stops the running step (test_resilience)
+    answer(services, agents, running["id"], {"summary": "late", "actions": [{"type": "SET_PLAN", "subtasks": [plan_item("a")]}]})
+    services.scheduler.run_once()
+    assert actions(services, task) == [] and subtasks(services, task) == {}
     api.post(f"/v1/tasks/{task}/resume")
     services.scheduler.run_once()
     assert len(active(services, task, "ORCHESTRATOR")) == 1  # it decides again once resumed

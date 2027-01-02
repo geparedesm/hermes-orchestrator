@@ -88,6 +88,7 @@ def main(argv: list[str] | None = None) -> int:
     bd = task.add_parser("budget", help="show the budget, or request an increase (--add agent_launches=5)")
     bd.add_argument("key")
     bd.add_argument("--add", action="append", default=[], metavar="COUNTER=N")
+    task.add_parser("health", help="where the task is, how long it waited, what failed, what it cost").add_argument("key")
     ins = task.add_parser("inspect", help="orchestration state: lease, plan, actions, budget")
     ins.add_argument("key")
     ins.add_argument("--manifest", action="store_true", help="generate an on-demand Task Manifest")
@@ -268,6 +269,8 @@ def main(argv: list[str] | None = None) -> int:
             return _call("POST", f"/v1/tasks/{args.key}/budget", body={"add": add}, mutate=True)
         if cmd == "checkpoints":
             return _call("GET", f"/v1/tasks/{args.key}/checkpoints")
+        if cmd == "health":
+            return _call("GET", f"/v1/tasks/{args.key}/health")
         if cmd == "inspect":
             if args.manifest:
                 return _call("POST", f"/v1/tasks/{args.key}/manifest", mutate=True)

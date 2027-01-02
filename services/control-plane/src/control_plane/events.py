@@ -24,6 +24,11 @@ ATTENTION_EVENTS = frozenset(
         "AUTH_REQUIRED",
         "BLOCKED",
         "PAUSED_BUDGET",
+        "BUDGET_NEARLY_EXHAUSTED",
+        "GATE_FAILING_REPEATEDLY",
+        "DISK_SPACE_LOW",
+        "TASK_PREFLIGHT",
+        "ORCHESTRATOR_REJECTED_REPEATEDLY",
         "WAITING_FOR_CREDIT",
         "TEST_FAILED",
         "READY_FOR_MERGE",
@@ -33,6 +38,7 @@ ATTENTION_EVENTS = frozenset(
         "PLATFORM_DEGRADED",
         "NOTIFICATION_TEST",
         "PREVIEW_READY",
+        "TASK_STALLED",
     }
 )
 # Aggregated into a periodic digest. Everything else (grants, workers, routing, steps) is audit only.

@@ -48,6 +48,10 @@ S = TaskState
 ORCHESTRATOR = Principal("control-plane", "orchestrator")
 LEASE_MINUTES = 30
 STEP_TIMEOUT_MINUTES = 45  # default for scheduler.orchestrator_step_minutes
+STALL_MINUTES = 30  # a working task with nothing running and no event this long is reported once
+WORKING_STATES = ('PLANNING', 'QUEUED', 'RUNNING', 'FIX_REQUIRED', 'TESTING', 'REVIEW', 'QUALITY_GATE', 'MERGING', 'VERIFYING')
+GATE_FAILURES_NOTICE = 3  # tell the person every third failed Quality Gate of a task
+MAX_SESSION_ROUNDS = 4  # a FEATURE developer session is resumed at most 3 times, then starts fresh
 MAX_STEP_FAILURES = 3
 MAX_ACTIONS = 30
 FAILBACK_HOLD = timedelta(minutes=10)
@@ -143,6 +147,7 @@ class Orchestration:
         reviews.on_recorded.append(self._on_review)
         verifications.on_finished.append(self._on_verification)
         tasks.on_transition.append(self._on_resumed)
+        tasks.on_transition.append(self._on_paused)
         gate.on_evaluated.append(self._on_gate)
         approvals.register_handler(ApprovalAction.ASSUMPTION, self._on_waiting_approval)
         approvals.register_renewer(ApprovalAction.ASSUMPTION, self._renew_assumption)
@@ -594,7 +599,7 @@ class Orchestration:
         uow.cur.execute("UPDATE tasks SET step_requested = false WHERE id = %s", (task["id"],))
         request = {"role": "ORCHESTRATOR", "provider": lease["provider"], "prompt": self.context_bundle(uow, task),
                    "result_schema": "orchestrator-step", "capabilities": {"project_read": True, "egress": "ALLOWLIST"},
-                   "max_turns": 40,
+                   "max_turns": 40, "resource_profile": "LIGHT",  # reads and plans only: 2 GB, not a developer's 4
                    "timeout_minutes": int(self.ctx.platform["scheduler"].get("orchestrator_step_minutes", STEP_TIMEOUT_MINUTES)), "lease_epoch": int(lease["epoch"]),
                    "purpose": {"orchestrator_step": True, "fenced": True, "epoch": int(lease["epoch"]), "cursor": cursor,
                                "retry": int(task["orchestrator_failures"]) > 0}}
@@ -809,6 +814,7 @@ class Orchestration:
         self._event(uow, task, "ORCHESTRATOR_STEP", (result.structured or {}).get("summary", "")[:300] or "step completed",
                     {"execution_id": str(execution["id"]), "actions": [a.get("type") for a in actions[:MAX_ACTIONS]]})
         rejected = False
+        plan_refused: str | None = None  # why this step's SET_PLAN was rejected
         started = False  # work this step set in motion (integration, executions)
         for seq, action in enumerate(actions[:MAX_ACTIONS]):
             task = self._task(uow, task["id"])
@@ -825,6 +831,12 @@ class Orchestration:
                 started = started or (action.get("type") in ("SUBMIT_FOR_QUALITY_GATE", "REQUEST_EXECUTION") and reason is not None)
             except (ApiError, ValueError) as exc:
                 outcome, reason = "REJECTED", str(getattr(exc, "message", exc))[:300]
+                if plan_refused and reason.startswith("unknown subtask"):
+                    # Most "unknown subtask" refusals followed a refused SET_PLAN in the same step that would have created
+                    # the key (T-7, T-9, T-10): name that cause, or the orchestrator keeps inventing keys.
+                    reason = f"{reason}: this step's SET_PLAN was rejected ({plan_refused[:160]}); fix the plan first"[:300]
+                if action.get("type") == "SET_PLAN":
+                    plan_refused = reason
             self._record_action(uow, task, execution, purpose["epoch"], seq, action, outcome, reason)
             rejected = rejected or outcome == "REJECTED"
         self._after_step(uow, task["id"], rejected)
@@ -852,6 +864,14 @@ class Orchestration:
         uow.cur.execute("UPDATE tasks SET orchestrator_failures = orchestrator_failures + 1 WHERE id = %s "
                         "RETURNING orchestrator_failures", (task["id"],))
         failures = int(uow.cur.fetchone()["orchestrator_failures"])  # type: ignore[index]
+        if rejected and failures == 2 and failures < MAX_STEP_FAILURES:
+            # The person hears it before the task blocks: two refused steps in a row rarely fix themselves.
+            uow.cur.execute("SELECT type, reason FROM orchestrator_actions WHERE task_id = %s AND outcome = 'REJECTED' "
+                            "ORDER BY created_at DESC LIMIT 1", (task_id,))
+            last = uow.cur.fetchone()
+            self._event(uow, task, "ORCHESTRATOR_REJECTED_REPEATEDLY",
+                        f"{task['key']}: 2 orchestrator steps in a row were refused and left nothing running"
+                        + (f"; last: {last['type']}: {last['reason']}" if last else ""), {"failures": failures})
         if failures >= MAX_STEP_FAILURES:
             self._move(uow, task, S.BLOCKED, reason=f"{failures} orchestrator steps in a row left nothing running")
         else:
@@ -1077,8 +1097,12 @@ class Orchestration:
                              + (f"; repeated: {', '.join(duplicated)}" if duplicated else ""))
         if any(re.match(r"^T-[0-9]+-[0-9]+$", k) for k in keys):
             raise ValueError("subtask keys are your own short names (like 'api'); T-n-m keys are assigned by the platform")
-        graph = {k: [d for d in (i.get("depends_on") or [])] for k, i in zip(keys, items, strict=True)}
         current = {s["local_key"]: s for s in self._subtasks(uow, task)}
+        # The context shows each subtask as "local_key [T-n-m]": a dependency named by its platform key means that subtask
+        # (T-10's plan depended on T-10-9 and was refused as unknown).
+        platform_keys = {s["key"]: k for k, s in current.items()}
+        items = [{**i, "depends_on": [platform_keys.get(d, d) for d in (i.get("depends_on") or [])]} for i in items]
+        graph = {k: [d for d in (i.get("depends_on") or [])] for k, i in zip(keys, items, strict=True)}
         # Accepted subtasks a new plan leaves out stay in it (below), so new subtasks may build on them (T-6's fixes did).
         kept = {k for k, s in current.items() if k not in graph and s["state"] in ("ACCEPTED", "INTEGRATED")}
         for key, deps in graph.items():
@@ -1601,8 +1625,20 @@ class Orchestration:
         provider = action.get("provider") or subtask["preferred_provider"]
         suggested = provider
         new_assignment = subtask["state"] != "FIX_REQUIRED"
-        if subtask["state"] == "FIX_REQUIRED" and subtask["developer_provider"]:
+        gave_up = self._gave_up_twice(uow, subtask)
+        feature_owner = self._feature_developer(uow, task, subtask) if new_assignment else None
+        if gave_up is not None:
+            # Two attempts in a row by the same developer ended "blocked" or "failed" (incomplete): a third costs the
+            # same and ends the same (Codex on T-11: eleven 2-minute "incomplete" runs). The other developer takes over.
+            provider = OTHER[gave_up]
+            self._event(uow, task, "AGENT_ROUTED", f"{subtask['key']}: {gave_up} gave up twice in a row; {provider} takes over",
+                        {"provider": provider, "reason": "gave_up_twice", "from": gave_up})
+        elif subtask["state"] == "FIX_REQUIRED" and subtask["developer_provider"]:
             provider = subtask["developer_provider"]  # fixes stay with the developer of the attempt
+        elif feature_owner is not None:
+            provider = feature_owner
+            self._event(uow, task, "AGENT_ROUTED", f"{subtask['key']}: the complete feature goes to {provider}",
+                        {"provider": provider, "reason": "feature_developer"})
         else:
             provider = self._route(uow, task, subtask["kind"], suggested=provider, quota_aware=True)
         if provider is None:
@@ -1612,10 +1648,46 @@ class Orchestration:
             provider = next((p for p in allowed if self._held(uow, p)), None)
             if provider is None:
                 raise Conflict("no provider is available")
+        # A chosen owner must not be re-routed by quota while its launch waits (launch() and queued launches re-route
+        # new assignments that carry new_assignment_routing).
+        pinned = feature_owner is not None or gave_up is not None
         self._develop(uow, task, subtask, provider, extra=action.get("prompt") or "", epoch=epoch,
                       kind="FIX" if subtask["state"] == "FIX_REQUIRED" else "DEVELOP",
-                      new_assignment=new_assignment, suggested=suggested)
+                      new_assignment=new_assignment and not pinned, suggested=suggested)
         return f"{subtask['key']} -> {provider}"
+
+    def _feature_developer(self, uow: UnitOfWork, task: Row, subtask: Row) -> str | None:
+        """The developer of a whole FEATURE implementation: `agents.feature_developer` (default claude), which delivered
+        T-9 and T-11 while Codex ended most such runs "incomplete" within minutes. Held for quota, it is still chosen:
+        the launch waits for its credit instead of handing the feature to a developer that gives up."""
+        if task.get("delivery_mode") != "FEATURE" or subtask["kind"] != "IMPLEMENT":
+            return None
+        agents = self._config(uow, task).get("agents") or {}
+        chosen = agents.get("feature_developer", "claude")
+        if not chosen or chosen not in agents.get("allowed_providers", ("claude", "codex")):
+            return None
+        if chosen not in self._available(uow) and not self._held(uow, chosen):
+            return None  # not logged in at all: route normally
+        return str(chosen)
+
+    def _gave_up_twice(self, uow: UnitOfWork, subtask: Row) -> str | None:
+        """The provider whose last two developer runs on this subtask both ended blocked or failed, if the other one can
+        take over."""
+        # The same assignment across plan revisions: its local key, or in FEATURE mode any IMPLEMENT row (T-11's
+        # assignment was re-created four times under new keys while Codex gave up on each).
+        uow.cur.execute("SELECT e.provider, e.state, e.result->>'status' AS status FROM executions e "
+                        "JOIN subtasks s ON s.id = e.subtask_id JOIN tasks t ON t.id = s.task_id "
+                        "WHERE s.task_id = %s AND e.role = 'DEVELOPER' AND e.state = ANY(%s) "
+                        "AND (s.local_key = %s OR (t.delivery_mode = 'FEATURE' AND s.kind = 'IMPLEMENT')) "
+                        "ORDER BY e.created_at DESC LIMIT 2",
+                        (subtask["task_id"], ["SUCCEEDED", "FAILED"], subtask["local_key"]))
+        last = uow.cur.fetchall()
+        if len(last) < 2 or last[0]["provider"] != last[1]["provider"]:
+            return None
+        if not all(r["status"] in ("blocked", "failed") for r in last):
+            return None
+        other = OTHER[last[0]["provider"]]
+        return last[0]["provider"] if other in self._available(uow) or self._held(uow, other) else None
 
     # ------------------------------------------------------------ pipeline
 
@@ -1684,7 +1756,12 @@ class Orchestration:
                             *(["", extra.strip()] if extra.strip() else []),
                             *(["", "## Project knowledge for these files"] + [f"- [{k['trust']}] {k['title']}: {k['body'][:300]}"
                                                                              for k in knowledge] if knowledge else []), "",
-                            "Work only on this subtask. Run the relevant tests, fix failures, and commit locally when done."])
+                            "Work only on this subtask. Run the relevant tests, fix failures, and commit locally when done.",
+                            "Start from the files named above and in the findings; read other files only when the change needs "
+                            "them, not to survey the repository.",
+                            "When instructions conflict on a detail you can undo (whether to commit, a name, how a test asserts "
+                            "something), take the safer reasonable option, state it as an assumption in your summary, and "
+                            "finish. Report blocked only for an irreversible choice or a conflict with a stated requirement."])
         if task.get("delivery_mode") == "FEATURE":
             from .delivery import feature_context
             prompt = feature_context(self.ctx, uow, task, self.reviews._request_text(uow, task)) + "\n\n" + prompt
@@ -1710,7 +1787,15 @@ class Orchestration:
                             (task["id"], subtask["id"], provider, f"{self.git._context(uow, task['key'])[1]['relative_path']}/{workspace['path']}"))
             previous = uow.cur.fetchone()
             if previous and not previous["resumed"]:
-                request["resume"] = str(previous["id"])
+                # Each resumed round re-reads the whole conversation (T-9..T-11 spent most tokens there): after
+                # MAX_SESSION_ROUNDS rounds start a fresh session in the same workspace, whose commits carry the work.
+                if self._session_rounds(uow, previous["id"]) < MAX_SESSION_ROUNDS:
+                    request["resume"] = str(previous["id"])
+                else:
+                    request["prompt"] += ("\n\nEarlier sessions already worked in this workspace: read `git log` and "
+                                          "`git status` first to see what is done, then continue from there.")
+                    self._event(uow, task, "SESSION_REFRESHED", f"{subtask['key']}: fresh {provider} session after "
+                                f"{MAX_SESSION_ROUNDS} resumed rounds", {"previous": str(previous["id"])})
         if task["state"] == S.QUEUED:
             task = self._move(uow, task, S.RUNNING, reason="subtask work started")
         elif task["state"] == S.FIX_REQUIRED:
@@ -1718,6 +1803,14 @@ class Orchestration:
         uow.cur.execute("UPDATE subtasks SET developer_provider = %s, state = 'IN_PROGRESS', updated_at = now() WHERE id = %s",
                         (provider, subtask["id"]))
         return self.launch(uow, task, kind, request, subtask=subtask)
+
+    @staticmethod
+    def _session_rounds(uow: UnitOfWork, execution_id: Any) -> int:
+        """How many executions the provider session of this one has run: it and the chain it resumed."""
+        uow.cur.execute("WITH RECURSIVE chain AS (SELECT id, resume_of, 1 AS n FROM executions WHERE id = %s "
+                        "UNION ALL SELECT e.id, e.resume_of, c.n + 1 FROM executions e JOIN chain c ON e.id = c.resume_of "
+                        "WHERE c.n < 100) SELECT max(n) AS n FROM chain", (execution_id,))
+        return int(uow.cur.fetchone()["n"] or 0)  # type: ignore[index]
 
     def _preflight_inputs(self, uow: UnitOfWork, task: Row, subtask: Row) -> dict[str, str]:
         """The integration verification's steps, for the developer's preflight (`ho-verify` in its workspace)."""
@@ -1805,6 +1898,10 @@ class Orchestration:
 
     def _step_failed(self, uow: UnitOfWork, execution: Row, failure: str | None) -> None:
         task = self._task(uow, execution["task_id"])
+        if execution.get("state") == "CANCELLED" and S(task["state"]) not in STEP_STATES:
+            # Stopped because the task was paused (_on_paused): not the orchestrator's failure; resuming decides again.
+            uow.cur.execute("UPDATE tasks SET step_requested = true WHERE id = %s", (task["id"],))
+            return
         lease = self.leases.get(uow, task["id"], lock=True)
         if execution.get("state") == "FAILED" and not execution.get("started_at") and (failure == "POLICY"
                                                or (execution.get("spec") or {}).get("image_wait_since")):
@@ -2138,7 +2235,12 @@ class Orchestration:
             "AND r.created_at >= coalesce((SELECT max(occurred_at) FROM events WHERE task_id = %s "
             "AND type = 'TASK_STATE_CHANGED' AND data->>'from' = 'TESTING' AND data->>'to' = 'REVIEW'), '-infinity')",
             (task["id"], task["id"]))
-        return {r["reviewer_provider"] for r in uow.cur.fetchall()}
+        done = {r["reviewer_provider"] for r in uow.cur.fetchall()}
+        uow.cur.execute("SELECT integration_sha FROM git_changes WHERE task_id = %s", (task["id"],))
+        changes = uow.cur.fetchone()
+        if changes and changes["integration_sha"]:
+            done |= set(self.reviews.reused_approvals(uow, task, changes["integration_sha"]))
+        return done
 
     def _launch_review(self, uow: UnitOfWork, task: Row, subtask: Row, request: dict[str, Any]) -> Row:
         # Review the subtask's own changes: from where its workspace started (its dependencies' work, if any).
@@ -2328,6 +2430,19 @@ class Orchestration:
         for provider in sorted(required_reviewer_set(developers) or {self._route(uow, task, "IMPLEMENT") or "claude"}):
             uow.after_commit.append(lambda key=task["key"], p=provider: self._integration_review_later(key, p))
 
+    def _on_paused(self, uow: UnitOfWork, task: Row, previous: str) -> None:
+        """A step still running when its task is paused can only have its actions refused ("task is PAUSED": 14 whole
+        steps thrown away in T-9 to T-11). Stop it now; the resumed task asks for a fresh step."""
+        if task["state"] not in (S.PAUSED, S.PAUSED_BUDGET) or previous in (S.PAUSED, S.PAUSED_BUDGET):
+            return
+        uow.cur.execute("SELECT id FROM executions WHERE task_id = %s AND role = 'ORCHESTRATOR' AND state = ANY(%s)",
+                        (task["id"], list(ACTIVE)))
+        stopped = [row["id"] for row in uow.cur.fetchall()]
+        for execution_id in stopped:
+            self.executions.stop(uow, execution_id, actor="orchestration", reason="task paused: the step resumes with the task")
+        if stopped:
+            uow.cur.execute("UPDATE tasks SET step_requested = true WHERE id = %s", (task["id"],))
+
     def _on_resumed(self, uow: UnitOfWork, task: Row, previous: str) -> None:
         """A verification that finished while the task was paused found it outside TESTING and was not applied, so a
         resume into TESTING waited for a result that had already arrived (T-8, perk-pass: 88 minutes, nothing
@@ -2354,6 +2469,12 @@ class Orchestration:
                     return  # no Git work while its reviewer is paused or out of credit; heal_reviews asks again later
                 task = self.tasks.get(uow, task_key, lock=True)  # one request per provider, however many paths ask
                 if task["state"] != S.REVIEW or self._integration_review_pending(uow, task["id"], provider):
+                    return
+                if provider in self._integration_reviewers_done(uow, task):
+                    # Its approval of this same commit stands (FEATURE): no second identical review.
+                    self._event(uow, task, "REVIEW_REUSED", f"{provider} already approved this commit; its review stands",
+                                {"provider": provider})
+                    self._integration_review_recorded(uow, task)
                     return
                 self.reviews.request(uow, task_key, provider=provider, principal=ORCHESTRATOR)
         except CapacityFull as exc:
@@ -2408,6 +2529,14 @@ class Orchestration:
         if evaluation["outcome"] == "FAIL" and task["state"] == S.FIX_REQUIRED:
             failing = [f"{r['name']}: {r['detail']}" for r in evaluation["requirements"] if r["status"] == "FAIL"]
             self._input(uow, task, "Quality Gate failed: " + "; ".join(failing)[:250], {"evaluation": str(evaluation["id"])})
+            uow.cur.execute("SELECT count(*) AS n FROM quality_gate_evaluations WHERE task_id = %s AND outcome = 'FAIL'",
+                            (task["id"],))
+            failures = int(uow.cur.fetchone()["n"])  # type: ignore[index]
+            if failures % GATE_FAILURES_NOTICE == 0:
+                # The loop is fixing the wrong thing or cannot fix it (T-9: 11 failed gates before it passed).
+                self._event(uow, task, "GATE_FAILING_REPEATEDLY",
+                            f"{task['key']}: Quality Gate failed {failures} times; last: " + "; ".join(failing)[:220],
+                            {"failures": failures, "failing": [r["name"] for r in evaluation["requirements"] if r["status"] == "FAIL"]})
 
     # ----------------------------------------------------------- approvals
 
@@ -2565,9 +2694,28 @@ class Orchestration:
                 moved += 1
         return moved
 
+    def watch_stalls(self) -> int:
+        """Tell the person once when a working task has had nothing running and no event for STALL_MINUTES: every
+        recovery path missed it (T-8 waited 88 minutes in TESTING with nothing running before anyone noticed)."""
+        with self.ctx.unit_of_work() as uow:
+            uow.cur.execute(
+                "SELECT t.* FROM tasks t WHERE t.state = ANY(%s) "
+                "AND NOT EXISTS (SELECT 1 FROM executions e WHERE e.task_id = t.id AND e.state = ANY(%s)) "
+                "AND NOT EXISTS (SELECT 1 FROM pending_launches p WHERE p.task_id = t.id) "
+                "AND NOT EXISTS (SELECT 1 FROM verifications v WHERE v.task_id = t.id AND v.state IN ('PREPARING', 'RUNNING')) "
+                "AND (SELECT max(occurred_at) FROM events e WHERE e.task_id = t.id) < now() - make_interval(mins => %s) "
+                "AND (SELECT type FROM events e WHERE e.task_id = t.id ORDER BY seq DESC LIMIT 1) <> 'TASK_STALLED'",
+                (list(WORKING_STATES), list(ACTIVE), STALL_MINUTES))
+            stalled = uow.cur.fetchall()
+            for task in stalled:
+                self._event(uow, task, "TASK_STALLED", f"{task['key']} has been in {task['state']} for over {STALL_MINUTES} "
+                            f"minutes with nothing running; `ho recovery run` or `ho task retry {task['key']}` may move it",
+                            {"state": task["state"], "idle_minutes": STALL_MINUTES}, actor="control-plane")
+        return len(stalled)
+
     def sync(self) -> dict[str, int]:
         stats = {"steps": 0, "adopted": self.adopt_orphans(), "failback": self.failback(), "reviews_healed": self.heal_reviews(),
-                 "launched": self.process_pending()}
+                 "launched": self.process_pending(), "stalled": self.watch_stalls()}
         with self.ctx.unit_of_work() as uow:
             uow.cur.execute(
                 """

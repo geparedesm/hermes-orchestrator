@@ -171,8 +171,9 @@ class Tasks:
         if body.get("ui_design_required") or detects_ui(body["request"] + " " + title):
             uow.cur.execute("UPDATE tasks SET ui_design_required = true WHERE id = %s", (task_id,))
             task["ui_design_required"] = True
-        self._create_budget(uow, task_id, budget_profile)
+        self._create_budget(uow, task_id, budget_profile, mode)
         self.waiting_for_commands(uow, task)  # warn at creation, not at the gate hours later
+        self.preflight(uow, task, effective)
         attached: list[Row] = []
         if files:
             attached = self._attach(uow, task, files, principal)
@@ -287,6 +288,29 @@ class Tasks:
             hook(uow, task, "task cancelled")
         return self.transition(uow, task, S.CANCELLED, trigger=Trigger.USER, actor=principal.value, reason="cancelled by user")
 
+    def preflight(self, uow: UnitOfWork, task: Row, config: dict[str, Any]) -> list[str]:
+        """What will stop this task later and only a person can fix, said when it is created instead of when an agent
+        runs into it: pen.dev blocked T-1, T-5, T-6 and T-8 seven times, each after agents had already run."""
+        problems = []
+        if task.get("ui_design_required"):
+            if not any(s.get("name") == "PEN_CLI_KEY" and s.get("environment") in ("local", "test")
+                       for s in config.get("secrets") or []):
+                problems.append("it needs a UI design, and pen.dev needs PEN_CLI_KEY as a local/test project secret")
+            uow.cur.execute("SELECT 1 FROM events WHERE type = 'BLOCKED' AND summary ILIKE '%%pen.dev%%' "
+                            "AND summary ILIKE '%%usage limit%%' AND occurred_at > now() - interval '30 days' LIMIT 1")
+            if uow.cur.fetchone():
+                problems.append("it needs a UI design, and pen.dev reported its plan usage limit in the last 30 days: "
+                                "check the pen.dev account has quota")
+        allowed = (config.get("agents") or {}).get("allowed_providers") or ["claude", "codex"]
+        uow.cur.execute("SELECT provider FROM credential_refs WHERE identity = %s AND status = 'AUTH_REQUIRED' "
+                        "AND provider = ANY(%s) ORDER BY provider", (self.ctx.provider_identity, list(allowed)))
+        problems += [f"{r['provider']} needs a new login (make auth-{r['provider']})" for r in uow.cur.fetchall()]
+        if problems:
+            record_event(uow.cur, "TASK_PREFLIGHT", actor="control-plane", project_id=task["project_id"], task_id=task["id"],
+                         summary=f"{task['key']} will need you: " + "; ".join(problems)[:260],
+                         data={"problems": problems}, pending=uow.events)
+        return problems
+
     def waiting_for_commands(self, uow: UnitOfWork, task: Row) -> bool:
         """A BACKLOG task of a project that lacks a mandatory command waits, with the reason on it, until the
         project's active configuration has every one (a template project's setup task excepted)."""
@@ -383,9 +407,13 @@ class Tasks:
 
     # ------------------------------------------------------------------ helpers
 
-    def _create_budget(self, uow: UnitOfWork, task_id: UUID, profile: str) -> None:
+    def _create_budget(self, uow: UnitOfWork, task_id: UUID, profile: str, mode: str = "SUBTASKS") -> None:
         budgets = self.ctx.platform["budgets"]
-        limits = {k: None for k in _BUDGET_COUNTERS} if profile == BudgetProfile.UNLIMITED else dict(budgets[profile])
+        if profile == BudgetProfile.UNLIMITED:
+            limits = {k: None for k in _BUDGET_COUNTERS}
+        else:  # a FEATURE task's long single development gets the feature counters of its profile
+            feature = (budgets.get("feature") or {}).get(profile) if mode == "FEATURE" else None
+            limits = {**budgets[profile], **(feature or {})}
         uow.cur.execute(
             "INSERT INTO budgets (task_id, profile, limits, consumed, thresholds, state) VALUES (%s, %s, %s, %s, %s, 'OK')",
             (task_id, profile, jsonb(limits), jsonb({k: 0 for k in _BUDGET_COUNTERS}), jsonb(budgets["thresholds"])),

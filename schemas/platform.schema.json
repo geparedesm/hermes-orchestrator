@@ -303,6 +303,22 @@
         "LARGE": {
           "$ref": "#/$defs/budget"
         },
+        "feature": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Counters that replace a profile's for FEATURE delivery tasks.",
+          "properties": {
+            "SMALL": {
+              "$ref": "#/$defs/budget_override"
+            },
+            "NORMAL": {
+              "$ref": "#/$defs/budget_override"
+            },
+            "LARGE": {
+              "$ref": "#/$defs/budget_override"
+            }
+          }
+        },
         "thresholds": {
           "type": "object",
           "additionalProperties": false,
@@ -364,6 +380,17 @@
           "exclusiveMinimum": 0,
           "maximum": 2048
         }
+      }
+    },
+    "budget_override": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "runtime_minutes": {"type": "integer", "minimum": 1},
+        "agent_launches": {"type": "integer", "minimum": 1},
+        "retries": {"type": "integer", "minimum": 0},
+        "review_cycles": {"type": "integer", "minimum": 1},
+        "subtasks": {"type": "integer", "minimum": 1}
       }
     },
     "budget": {

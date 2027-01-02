@@ -9,9 +9,22 @@ Day-to-day operation of a hermes-orchestrator stack: health, backups, updates, r
 ```bash
 make check                 # control plane ready, dependencies healthy, schema at head, Hermes plugin and Dashboard up
 ho recovery status         # component health (DEGRADED after three failed probes), open intents, pending notifications
-                           # the disk component is DEGRADED from HO_DISK_ALERT_PERCENT (default 85%) used space
+                           # the disk component is DEGRADED from HO_DISK_ALERT_PERCENT (default 85%) used space;
+                           # from HO_DISK_WARN_PERCENT (default 80%) a DISK_SPACE_LOW notice goes out once a day
 ho health                  # control plane readiness
+ho task health T-12        # one task: time in state, running work, waits (BLOCKED, PAUSED...), agent give-ups,
+                           # review outcomes, Quality Gate passes and failures, refused actions, usage by role, budget
 ```
+
+The person is told (ATTENTION notifications) before a task blocks:
+
+| Event | When |
+| --- | --- |
+| `TASK_PREFLIGHT` | at creation: a UI task without `PEN_CLI_KEY`, pen.dev out of quota in the last 30 days, a provider needing a login |
+| `BUDGET_NEARLY_EXHAUSTED` | a budget counter passes `optimize_percent` (85%); the notice gives the `ho task budget --add` line |
+| `GATE_FAILING_REPEATEDLY` | every third failed Quality Gate of a task |
+| `ORCHESTRATOR_REJECTED_REPEATEDLY` | two orchestrator steps in a row were refused and left nothing running |
+| `TASK_STALLED` | a working task with nothing running and no event for 30 minutes, or a finished execution whose result could not be applied in 5 passes |
 
 `GET /metrics` (operator token) serves Prometheus text: tasks by state, queue length, executions, provider tokens, approvals, notifications, and component health. Nothing in v1 requires Prometheus; point a scraper at it if you run one.
 
@@ -97,6 +110,8 @@ ho update list                             # STARTED, SUCCEEDED, ROLLED_BACK, or
 ```
 
 `update.sh` first runs `scripts/check.sh` on the running stack and stops without consuming the approval if it fails (the same check after the update could only roll back). It writes its output to `backups/update-<version>-<time>.log`. Then it consumes the approval (refused if it is not approved, expired, or the running version changed), takes a backup, builds the images with the new tag, starts the stack (migrations run first), and runs `scripts/check.sh`. If the check fails it runs `scripts/rollback.sh`: the previous version's images (still tagged) and the pre-update backup (migrations only move forward). To roll back by hand later: `HO_ROLLBACK_VERSION=<version> scripts/rollback.sh backups/<timestamp>`.
+
+Each version tags about 20 worker images. Before building, when the disk is at least `HO_UPDATE_PRUNE_PERCENT` (default 75%) full, `update.sh` removes the `hermes-orchestrator/*:<version>` and `:dev` tags other than the running version's; after a successful update it removes all but the new and the previous version (kept for a rollback). `pinned`, `pinned-previous` and the build cache are kept (without the cache every image rebuilds and an update takes over an hour).
 
 ## Pinned versions
 

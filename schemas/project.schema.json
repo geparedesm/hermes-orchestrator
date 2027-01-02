@@ -92,7 +92,8 @@
             "tests": { "$ref": "#/$defs/provider" }
           }
         },
-        "orchestrator_may_develop": { "type": "boolean", "default": true }
+        "orchestrator_may_develop": { "type": "boolean", "default": true },
+        "feature_developer": { "enum": ["claude", "codex", null], "default": "claude", "description": "Developer of a whole FEATURE implementation; null routes it like any assignment." }
       }
     },
     "review": {
