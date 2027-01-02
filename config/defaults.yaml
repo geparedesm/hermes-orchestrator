@@ -72,9 +72,15 @@ scheduler:
 # Budget profile limits (MASTER_SPEC section 70). null = not limited by that counter.
 budgets:
   SMALL: {runtime_minutes: 120, agent_launches: 6, retries: 2, review_cycles: 2, subtasks: 3, provider_usage_units: null}
-  NORMAL: {runtime_minutes: 480, agent_launches: 20, retries: 6, review_cycles: 4, subtasks: 10, provider_usage_units: null}
+  NORMAL: {runtime_minutes: 480, agent_launches: 40, retries: 6, review_cycles: 4, subtasks: 10, provider_usage_units: null}
   LARGE: {runtime_minutes: 1440, agent_launches: 60, retries: 15, review_cycles: 8, subtasks: 30, provider_usage_units: null}
   thresholds: {warning_percent: 70, optimize_percent: 85}
+  # A FEATURE task runs one long development with many resumed rounds and whole-change reviews: these counters
+  # replace the profile's for it (measured on T-7..T-11, which each needed manual raises under NORMAL).
+  feature:
+    SMALL: {runtime_minutes: 300, agent_launches: 60, retries: 8, review_cycles: 4}
+    NORMAL: {runtime_minutes: 900, agent_launches: 150, retries: 20, review_cycles: 8}
+    LARGE: {runtime_minutes: 2880, agent_launches: 300, retries: 40, review_cycles: 16}
 
 # Defaults layer below .hermes/project.yaml (same shape as schemas/project.schema.json).
 project_defaults:

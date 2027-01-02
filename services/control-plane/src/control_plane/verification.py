@@ -399,6 +399,25 @@ class Reviews:
                                    developers=[d for d in developers if d != provider],
                                    scope=f"the change of task {task_key} for merge into {changes['target_branch']}")
 
+    def reused_approvals(self, uow: UnitOfWork, task: Row, commit: str) -> dict[str, Row]:
+        """FEATURE only: a subtask review that approved this exact commit, met the requirements and left nothing open
+        stands for its reviewer's integration review. The single assignment is the whole feature and its review already
+        read the whole request (T-11: Claude approved the same commit twice, 15 minutes apart, four times)."""
+        if task.get("delivery_mode") != "FEATURE":
+            return {}
+        uow.cur.execute("SELECT DISTINCT ON (r.reviewer_provider) r.* FROM reviews r WHERE r.task_id = %s AND r.commit_sha = %s "
+                        "AND r.subtask_id IS NOT NULL "
+                        # Revised requirements or a retry ask for a fresh verdict, even on the same commit.
+                        "AND r.created_at >= coalesce((SELECT max(occurred_at) FROM events WHERE task_id = r.task_id "
+                        "AND type IN ('REQUIREMENTS_REVISED', 'RETRY_SCHEDULED')), '-infinity') "
+                        "ORDER BY r.reviewer_provider, r.created_at DESC", (task["id"], commit))
+        found = {}
+        for review in uow.cur.fetchall():
+            uow.cur.execute("SELECT 1 FROM review_findings WHERE review_id = %s AND status = 'OPEN' LIMIT 1", (review["id"],))
+            if review["outcome"] == "APPROVED" and review["requirements_met"] and uow.cur.fetchone() is None:
+                found[review["reviewer_provider"]] = review
+        return found
+
     def _previous_round(self, uow: UnitOfWork, task: Row, provider: str, commit: str) -> list[str]:
         """This reviewer's last integration review of the task, when it asked for changes: what it found, and the commit
         it saw, so the next round checks those fixes and the new change instead of starting over."""
@@ -460,6 +479,8 @@ class Reviews:
         return self.executions.request(uow, principal=principal, task_key=task["key"], req=ExecutionRequest(
             role="REVIEWER", provider=provider, prompt=prompt, workspace=ws["path"], result_schema="review-result",
             max_turns=REVIEW_MAX_TURNS,
+            # With a test environment the tests run in its own containers, so the reviewer itself needs little memory.
+            resource_profile="LIGHT" if services else None,
             capabilities={"workspace": "READ", "git": "READ", "tests": "EXECUTE", **({"test_services": True} if services else {})},
             subtask_id=subtask["id"] if subtask else None, lease_epoch=lease_epoch,
             purpose={"review": True, "commit": commit, "developers": developers,
@@ -573,6 +594,7 @@ class QualityGate:
         uow.cur.execute("SELECT DISTINCT ON (reviewer_provider) * FROM reviews WHERE task_id = %s AND commit_sha = %s "
                         "AND subtask_id IS NULL ORDER BY reviewer_provider, created_at DESC", (task["id"], commit))
         latest = {r["reviewer_provider"]: r for r in uow.cur.fetchall()}
+        latest = {**self.reviews.reused_approvals(uow, task, commit), **latest}  # an integration review of its own wins
         relevant = [latest[p] for p in sorted(latest) if not required_reviewers or p in required_reviewers]
         review = relevant[0] if relevant else None
         findings: list[Row] = []

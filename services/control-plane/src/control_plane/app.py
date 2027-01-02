@@ -714,6 +714,12 @@ def create_app(services: Services) -> FastAPI:
         with ctx.unit_of_work() as uow:
             return jsonable(orchestrator().inspect(uow, key))
 
+    @app.get("/v1/tasks/{key}/health")
+    def task_health(key: str, _: Identity = Depends(identity)) -> dict[str, Any]:
+        from .task_health import task_health as health
+        with ctx.unit_of_work() as uow:
+            return jsonable(health(uow, services.tasks.get(uow, key)))
+
     @app.post("/v1/tasks/{key}/manifest", status_code=201)
     def task_manifest(key: str, who: Principal = Depends(principal),
                       idempotency_key: str | None = Header(default=None)) -> JSONResponse:

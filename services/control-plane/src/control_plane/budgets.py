@@ -76,6 +76,15 @@ def _save(uow: UnitOfWork, task: Row, budget: Row, consumed: dict[str, Any], res
         record_event(uow.cur, "BUDGET_THRESHOLD", actor="control-plane", project_id=task["project_id"], task_id=task["id"],
                      summary=f"{task['key']} budget {state.lower()}: {counter} at {percent:.0f}%",
                      data={"state": state, "counter": counter, "percent": round(percent)}, pending=uow.events)
+    if state == "OPTIMIZE" and budget["state"] in ("OK", "WARNING") and counter:
+        # Ask a person before the task pauses: a raise now avoids a PAUSED_BUDGET stop mid-work.
+        limit = budget["limits"][counter]
+        step = max(1, round(float(limit) / 2))
+        record_event(uow.cur, "BUDGET_NEARLY_EXHAUSTED", actor="control-plane", project_id=task["project_id"],
+                     task_id=task["id"], summary=f"{task['key']} has used {percent:.0f}% of {counter} ({limit}); "
+                     f"to keep it running: ho task budget {task['key']} --add {counter}={step}",
+                     data={"counter": counter, "percent": round(percent), "limit": limit,
+                           "suggested_add": {counter: step}}, pending=uow.events)
     return state
 
 

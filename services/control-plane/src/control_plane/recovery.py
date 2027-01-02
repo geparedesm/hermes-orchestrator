@@ -38,6 +38,7 @@ log = logging.getLogger(__name__)
 DEGRADED_AFTER = 3  # consecutive failed checks
 # A full disk truncated Hermes's WhatsApp session (2026-10-24) and failed every later update: warn well before it.
 DISK_LIMIT_PERCENT = int(os.environ.get("HO_DISK_ALERT_PERCENT", "85"))
+DISK_WARN_PERCENT = int(os.environ.get("HO_DISK_WARN_PERCENT", "80"))
 INTENT_GRACE = timedelta(minutes=2)
 PERIODIC_EVERY = 12  # scheduler passes between periodic reconciliations
 
@@ -112,6 +113,7 @@ class Health:
                   "redis": lambda: not self.ctx.coordinator.enabled or self.ctx.coordinator.ping(),
                   "disk": self._disk}
         states = {}
+        self._disk_warning()
         for component, probe in probes.items():
             try:
                 ok, error = bool(probe()), None
@@ -119,6 +121,21 @@ class Health:
                 ok, error = False, str(exc)[:300]
             states[component] = self.record(component, ok, error)
         return states
+
+    def _disk_warning(self) -> None:
+        """Warn a day ahead of DISK_LIMIT_PERCENT, at most once a day: past it launches and updates fail (2026-12-29:
+        an update built for 35 minutes and rolled back on a full disk)."""
+        usage = shutil.disk_usage("/")
+        percent = round(100 * usage.used / usage.total)
+        if percent < DISK_WARN_PERCENT or percent >= DISK_LIMIT_PERCENT:
+            return
+        with self.ctx.unit_of_work() as uow:
+            uow.cur.execute("SELECT 1 FROM events WHERE type = 'DISK_SPACE_LOW' AND occurred_at > now() - interval '1 day'")
+            if uow.cur.fetchone() is None:
+                record_event(uow.cur, "DISK_SPACE_LOW", actor="control-plane",
+                             summary=f"disk {percent}% full ({usage.free // 2**30} GB free); at {DISK_LIMIT_PERCENT}% the "
+                             "platform stops launching: remove old image tags (docs/operations.md)",
+                             data={"percent": percent}, pending=uow.events)
 
     @staticmethod
     def _disk() -> bool:

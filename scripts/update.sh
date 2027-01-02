@@ -52,6 +52,23 @@ echo "== snapshot (update $RUN: $FROM -> $TO)"
 BACKUP="$(HO_BACKUP_DIR="${HO_BACKUP_DIR:-./backups}" scripts/backup.sh | tail -1 | sed 's/^backup complete: //')"
 echo "backup $BACKUP"
 
+# Each version tags ~20 worker images (up to 6 GB each): old tags filled the disk and a full disk fails the health
+# check after the build, so the update rolled back (2026-12-29). Remove version tags other than the ones kept
+# (rmi without -f leaves images a container still uses) and dangling layers; the build cache stays, or the next
+# build starts from scratch and takes over an hour.
+prune_old_tags() {
+  local keep=" $* " tag
+  docker images --format '{{.Repository}}:{{.Tag}}' | grep -E '^hermes-orchestrator/[a-z0-9-]+:([0-9]{4}\.[0-9]{2}\.[0-9]{2}-[0-9]+|dev)$' |
+    while read -r tag; do [[ "$keep" == *" ${tag##*:} "* ]] || docker rmi "$tag" >/dev/null 2>&1 || true; done || true
+  docker image prune -f >/dev/null 2>&1 || true
+}
+disk_percent() { df -P / | awk 'NR == 2 { sub("%", "", $5); print $5 }'; }
+if (( $(disk_percent) >= ${HO_UPDATE_PRUNE_PERCENT:-75} )); then
+  echo "== disk $(disk_percent)% full: removing image tags older than $FROM"
+  prune_old_tags "$FROM"
+  echo "disk now $(disk_percent)%"
+fi
+
 echo "== update"
 cp "$ENV_FILE" "$ENV_FILE.pre-update"
 set_version() { if grep -qE '^HO_VERSION=' "$ENV_FILE"; then sed -i.bak "s/^HO_VERSION=.*/HO_VERSION=$1/" "$ENV_FILE" && rm -f "$ENV_FILE.bak"; else echo "HO_VERSION=$1" >> "$ENV_FILE"; fi; }
@@ -59,6 +76,7 @@ set_version() { if grep -qE '^HO_VERSION=' "$ENV_FILE"; then sed -i.bak "s/^HO_V
 if scripts/init-secrets.sh >/dev/null && HO_VERSION="$TO" make images >/dev/null && set_version "$TO" && dc up -d --build --wait >/dev/null && scripts/check.sh; then
   ho update finish "$RUN" SUCCEEDED --note "updated from $FROM; backup $BACKUP" >/dev/null
   echo "update to $TO succeeded"
+  prune_old_tags "$FROM" "$TO"  # the previous version stays for a rollback
   exit 0
 fi
 

@@ -109,3 +109,91 @@ def test_an_integration_review_sees_its_previous_round(api, services, agents, re
         lines = services.reviews._previous_round(uow, row, first["provider"], "f" * 40)
     text = "\n".join(lines)
     assert "## Your previous round" in text and "No test covers the greeting" in text
+
+
+def test_a_feature_task_gets_the_feature_budget(api, services, agents, repo, task):
+    """T-7..T-11 each needed manual raises: a FEATURE task's one long development now has room for its rounds."""
+    key = api.post("/v1/tasks", {"project": "demo", "request": "Add a farewell endpoint", "delivery_mode": "FEATURE"}).json()["key"]
+    feature = api.get(f"/v1/tasks/{key}/budget").json()["limits"]
+    normal = api.get(f"/v1/tasks/{task}/budget").json()["limits"]
+    assert feature["agent_launches"] == 150 and feature["review_cycles"] == 8 and feature["runtime_minutes"] == 900
+    assert normal["agent_launches"] == 40 and feature["subtasks"] == normal["subtasks"]
+
+
+def test_a_budget_near_its_limit_asks_the_person_before_pausing(api, services, agents, task):
+    from control_plane import budgets
+
+    with services.ctx.unit_of_work() as uow:
+        row = services.tasks.get(uow, task, lock=True)
+        budget = q(services, "SELECT * FROM budgets WHERE task_id = %s", row["id"])[0]
+        consumed = {**budget["consumed"], "agent_launches": round(budget["limits"]["agent_launches"] * 0.9)}
+        assert budgets._save(uow, row, budget, consumed, budget["reserved"] or {}) == "OPTIMIZE"
+    [event] = q(services, "SELECT summary, data FROM events WHERE type = 'BUDGET_NEARLY_EXHAUSTED'")
+    assert f"ho task budget {task} --add agent_launches=20" in event["summary"]
+    assert q(services, "SELECT priority FROM notifications WHERE payload->>'type' = 'BUDGET_NEARLY_EXHAUSTED'")[0]["priority"] == "ATTENTION"
+
+
+def test_a_long_feature_session_starts_fresh_in_the_same_workspace(api, services, agents, repo, task, monkeypatch):
+    """T-9..T-11: each resumed round re-read the whole conversation; after a few rounds a fresh session is cheaper."""
+    from control_plane import orchestration
+
+    monkeypatch.setattr(orchestration, "MAX_SESSION_ROUNDS", 1)
+    plan_and_start(services, agents, task)
+    [dev] = active(services, task, "DEVELOPER")
+    q(services, "UPDATE tasks SET delivery_mode = 'FEATURE' WHERE key = %s", task)
+    develop(services, agents, repo, dev, {"a.py": "x = 1\n"})
+    review_verdict(services, agents, active(services, task, "REVIEWER")[0], CHANGES)
+    [fix] = active(services, task, "DEVELOPER")
+    assert fix["workspace"] == dev["workspace"] and fix["resume_of"] is None
+    assert "Earlier sessions already worked in this workspace" in agents.specs[str(fix["id"])]["inputs"]["prompt.md"]
+    assert q(services, "SELECT count(*) AS n FROM events WHERE type = 'SESSION_REFRESHED'")[0]["n"] == 1
+
+
+def test_a_feature_approval_of_the_same_commit_stands_for_the_integration_review(api, services, agents, repo, task):
+    """T-11: Claude approved the same commit at the subtask and at the integration review, 15 minutes apart, 4 times."""
+    from test_orchestration import finish_verification  # type: ignore[import-not-found]
+
+    plan_and_start(services, agents, task)
+    q(services, "UPDATE tasks SET delivery_mode = 'FEATURE' WHERE key = %s", task)  # stand-in for a FEATURE task
+    [dev] = active(services, task, "DEVELOPER")
+    develop(services, agents, repo, dev, {"a.py": "print('hello')\n"})
+    [review] = active(services, task, "REVIEWER")
+    review_verdict(services, agents, review)
+    finish_verification(services, agents, task)
+    services.scheduler.run_once()
+    assert not active(services, task, "REVIEWER")
+    assert q(services, "SELECT count(*) AS n FROM events WHERE type = 'REVIEW_REUSED'")[0]["n"] == 1
+    [gate] = q(services, "SELECT requirements FROM quality_gate_evaluations ORDER BY evaluated_at DESC LIMIT 1")
+    assert {r["name"]: r["status"] for r in gate["requirements"]}["cross_review"] == "PASS"
+
+
+def test_two_refused_steps_in_a_row_tell_the_person(api, services, agents, task):
+    for _ in range(2):
+        step(services, agents, task, {"type": "REQUEST_EXECUTION", "subtask": "nope", "provider": "codex"})
+    [event] = q(services, "SELECT summary FROM events WHERE type = 'ORCHESTRATOR_REJECTED_REPEATEDLY'")
+    assert "REQUEST_EXECUTION" in event["summary"]
+
+
+def test_a_working_task_with_nothing_running_is_reported_once(api, services, agents, task, monkeypatch):
+    from control_plane import orchestration
+
+    monkeypatch.setattr(orchestration, "STALL_MINUTES", 0)  # events are append-only: shorten the wait instead
+    [step_run] = active(services, task, "ORCHESTRATOR")
+    q(services, "UPDATE executions SET state = 'SUCCEEDED' WHERE id = %s", step_run["id"])  # stand-in: nothing running
+    assert services.orchestration.watch_stalls() == 1
+    assert services.orchestration.watch_stalls() == 0
+    assert q(services, "SELECT priority FROM notifications WHERE payload->>'type' = 'TASK_STALLED'")[0]["priority"] == "ATTENTION"
+
+
+def test_task_health_summarizes_waits_failures_and_usage(api, services, agents, repo, task):
+    plan_and_start(services, agents, task)
+    health = api.get(f"/v1/tasks/{task}/health").json()
+    assert health["state"] == "RUNNING" and health["running"][0]["role"] == "DEVELOPER"
+    assert health["orchestrator_actions"]["ACCEPTED"] >= 3
+    assert health["usage_units"]["total"] > 0 and "orchestrator:claude" in health["usage_units"]["by_role"]
+
+
+def test_a_ui_task_without_a_pen_key_is_flagged_when_created(api, services, agents, task):
+    key = api.post("/v1/tasks", {"project": "demo", "request": "Add a settings page", "ui_design_required": True}).json()["key"]
+    [event] = q(services, "SELECT summary FROM events WHERE type = 'TASK_PREFLIGHT'")
+    assert key in event["summary"] and "PEN_CLI_KEY" in event["summary"]
